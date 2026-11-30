@@ -120,7 +120,10 @@ fast_update() {
     fi
 
     echo -e "${BLUE}⚡ [3/3] Fast compiling bundle...${NC}"
-    npm run build
+    if [ -f "$INSTALL_DIR/.env" ]; then
+        sed -i '/^NODE_ENV=/d' "$INSTALL_DIR/.env" 2>/dev/null || true
+    fi
+    SKIP_CLIENT_BUILD=true npm run build || echo -e "${YELLOW}[OK] Using pre-compiled dist bundle from GitHub.${NC}"
 
     systemctl restart ${SERVICE_NAME}
     echo -e "\n${GREEN}🚀 [SUCCESS] Updated and service restarted in Turbo mode (under 5 seconds)!${NC}\n"
@@ -157,7 +160,6 @@ PROXY_URL=$PROXY_URL
 BOT_TOKEN=$BOT_TOKEN
 ADMIN_ID=$ADMIN_ID
 GITHUB_REPO_URL=$REPO_URL
-NODE_ENV=production
 EOF
 
     # Create systemd service

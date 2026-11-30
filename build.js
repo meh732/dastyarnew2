@@ -27,22 +27,72 @@ if (isCpanel || !hasVite) {
   process.exit(0);
 }
 
+function getNewestMtime(targets) {
+  let newest = 0;
+  for (const target of targets) {
+    if (!fs.existsSync(target)) continue;
+    const stat = fs.statSync(target);
+    if (stat.isDirectory()) {
+      for (const entry of fs.readdirSync(target)) {
+        const childTime = getNewestMtime([path.join(target, entry)]);
+        if (childTime > newest) newest = childTime;
+      }
+    } else if (stat.mtimeMs > newest) {
+      newest = stat.mtimeMs;
+    }
+  }
+  return newest;
+}
+
 try {
   const args = process.argv.slice(2);
-  const skipClient = args.includes('--server-only') || process.env.SKIP_CLIENT_BUILD === 'true';
+  const distIndex = path.join(process.cwd(), 'dist', 'index.html');
+  const distServer = path.join(process.cwd(), 'dist', 'server.cjs');
+  const isAiStudio = !!process.env.AIS_DEV_SERVER_PORT || !!process.env.GEMINI_API_KEY || process.env.CREATE_ZIP === 'true';
 
-  if (!skipClient) {
+  const clientSrcMtime = getNewestMtime([
+    path.join(process.cwd(), 'src'),
+    path.join(process.cwd(), 'index.html'),
+    path.join(process.cwd(), 'vite.config.ts')
+  ]);
+  const distIndexMtime = fs.existsSync(distIndex) ? fs.statSync(distIndex).mtimeMs : 0;
+
+  // Build Client UI when in AI Studio, when --client/--all is passed, or when src/ is newer than dist/index.html (with 5s git checkout tolerance)
+  const needsClientBuild =
+    !args.includes('--server-only') &&
+    process.env.SKIP_CLIENT_BUILD !== 'true' &&
+    (isAiStudio || args.includes('--client') || args.includes('--all') || !distIndexMtime || (clientSrcMtime - distIndexMtime > 5000));
+
+  if (needsClientBuild) {
     console.log('⚡ Building Client UI with Vite...');
+    // Remove old hashed assets in dist/assets before rebuilding
+    const assetsDir = path.join(process.cwd(), 'dist', 'assets');
+    if (fs.existsSync(assetsDir)) {
+      try { fs.rmSync(assetsDir, { recursive: true, force: true }); } catch (e) {}
+    }
     execSync('npx vite build', { stdio: 'inherit' });
   } else {
-    console.log('⚡ Skipping Client UI build (--server-only).');
+    console.log('⚡ Client UI in dist/ is already up-to-date (instant skip).');
   }
 
   console.log('⚡ Bundling Server with esbuild (instant 0.2s)...');
-  execSync('npx esbuild server.ts --bundle --platform=node --format=cjs --external:vite --sourcemap --outfile=dist/server.cjs', { stdio: 'inherit' });
-
-  // Only create cpanel-deploy.zip if explicitly requested or in AI Studio environment
-  const isAiStudio = !!process.env.AIS_DEV_SERVER_PORT || !!process.env.GEMINI_API_KEY || process.env.CREATE_ZIP === 'true';
+  try {
+    const esbuild = require('esbuild');
+    esbuild.buildSync({
+      entryPoints: ['server.ts'],
+      bundle: true,
+      platform: 'node',
+      format: 'cjs',
+      external: ['vite'],
+      outfile: 'dist/server.cjs',
+    });
+  } catch (esbErr) {
+    if (fs.existsSync(distServer)) {
+      console.log('⚠️ esbuild note (' + esbErr.message + ') - using pre-compiled dist/server.cjs from repository.');
+    } else {
+      throw esbErr;
+    }
+  }
 
   if (isAiStudio) {
     try {
