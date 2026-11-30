@@ -768,8 +768,9 @@ export default function App() {
           ? parsed.userRules.length 
           : (Array.isArray(parsed.config?.userRules) ? parsed.config.userRules.length : 0);
         const custCount = Array.isArray(parsed.customers) ? parsed.customers.length : 0;
+        const groupsCount = Array.isArray(parsed.groups) ? parsed.groups.length : 0;
 
-        if (invCount === 0 && rulesCount === 0 && !parsed.config) {
+        if (invCount === 0 && rulesCount === 0 && custCount === 0 && groupsCount === 0 && !parsed.config) {
           throw new Error('فایل JSON شامل اطلاعات سازگار با ساختار پشتیبان ربات نمی‌باشد.');
         }
 
@@ -782,7 +783,7 @@ export default function App() {
             inventoryCount: invCount,
             userRulesCount: rulesCount,
             customersCount: custCount,
-            groupsCount: Array.isArray(parsed.groups) ? parsed.groups.length : 0
+            groupsCount
           },
           inventory: parsed.inventory || [],
           userRules: parsed.userRules || parsed.config?.userRules || [],
@@ -811,8 +812,15 @@ export default function App() {
         body: JSON.stringify(backupPreview),
       });
 
-      const data = await res.json();
-      if (res.ok && data.success) {
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        throw new Error(`پاسخ نامعتبر از سرور (${res.status})`);
+      }
+
+      if (res.ok && data?.success) {
         // Sync local storage backups safely
         if (backupPreview.inventory && backupPreview.inventory.length > 0) {
           safeSetLocalStorage('bot_inventory_backup', JSON.stringify(backupPreview.inventory));
@@ -829,11 +837,11 @@ export default function App() {
         setJsonFileName('');
         await fetchState(false);
       } else {
-        showMessage(data.error || 'خطا در اعمال نسخه پشتیبان روی سرور', 'error');
+        showMessage(data?.error || 'خطا در اعمال نسخه پشتیبان روی سرور', 'error');
       }
     } catch (err: any) {
       console.error(err);
-      showMessage('خطا در برقراری ارتباط با سرور برای بازگردانی', 'error');
+      showMessage(err?.message || 'خطا در برقراری ارتباط با سرور برای بازگردانی', 'error');
     } finally {
       setIsRestoringBackup(false);
     }
