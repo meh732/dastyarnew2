@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import { 
   Bot, Upload, Settings, List, Save, Play, Square, Server, CheckCircle2, 
@@ -8,6 +8,22 @@ import {
   HardDrive, Cpu, Activity, ExternalLink, ArrowDownToLine, Wrench
 } from 'lucide-react';
 import type { AppState, BotConfig, InventoryItem, CustomerRequest, UserRule, FullBackupData, GitStatusInfo, SystemLogEntry } from './types';
+
+const safeGetLocalStorage = (key: string): string | null => {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+};
+
+const safeSetLocalStorage = (key: string, value: string): void => {
+  try {
+    localStorage.setItem(key, value);
+  } catch (err) {
+    console.warn(`localStorage setItem skipped for "${key}":`, err);
+  }
+};
 
 const normalizePersianArabicNumbers = (str: string | undefined | null): string => {
   if (!str) return "";
@@ -28,8 +44,16 @@ const normalizeLettersAndNumbers = (str: string | undefined | null): string => {
   
   // 1. Normalize Persian/Arabic numbers to English
   let res = normalizePersianArabicNumbers(str).toLowerCase();
+
+  // 2. Normalize Arabic letter variants to Persian/English standard
+  res = res
+    .replace(/ك/g, 'ک')
+    .replace(/[يى]/g, 'ی')
+    .replace(/ة/g, 'ه')
+    .replace(/ؤ/g, 'و')
+    .replace(/[إأآء]/g, 'ا');
   
-  // 2. Normalize common Persian phonetic spellings of English letters (do this first to match multi-char sequences)
+  // 3. Normalize common Persian phonetic spellings of English letters (do this first to match multi-char sequences)
   res = res
     .replace(/ایکس/g, 'x')
     .replace(/اچ/g, 'h')
@@ -45,38 +69,6 @@ const normalizeLettersAndNumbers = (str: string | undefined | null): string => {
     .replace(/ال/g, 'l')
     .replace(/ار/g, 'r')
     .replace(/اس/g, 's');
-
-  // 3. Normalize single interchangeable Persian letters to English (both phonetic and layout-based)
-  res = res
-    .replace(/پ/g, 'p')
-    .replace(/ک/g, 'k')
-    .replace(/ی/g, 'y')
-    .replace(/م/g, 'm')
-    .replace(/ه/g, 'h')
-    .replace(/د/g, 'd')
-    .replace(/ت/g, 't')
-    .replace(/ن/g, 'n')
-    .replace(/ب/g, 'b')
-    .replace(/ج/g, 'j')
-    .replace(/س/g, 's')
-    .replace(/ر/g, 'r')
-    .replace(/ل/g, 'l')
-    .replace(/و/g, 'v')
-    .replace(/چ/g, 'ch')
-    .replace(/ف/g, 'f')
-    .replace(/ق/g, 'q')
-    .replace(/گ/g, 'g')
-    .replace(/ص/g, 'w')
-    .replace(/ث/g, 'e')
-    .replace(/غ/g, 'g')
-    .replace(/ع/g, 'u')
-    .replace(/خ/g, 'o') // physically 'o' is very common
-    .replace(/ح/g, 'p') // physically 'p' is very common
-    .replace(/ش/g, 'a') // physically 'a' is very common
-    .replace(/ظ/g, 'z')
-    .replace(/ط/g, 'x') // physically 'x'
-    .replace(/ز/g, 'z')
-    .replace(/ذ/g, 'b'); // physically 'b'
 
   // 4. Normalize letter 'o' / 'O' to '0' (zero) since 'o' is never used in auto OEM part numbers
   res = res.replace(/o/g, '0');
@@ -175,16 +167,20 @@ export default function App() {
   const [backupPreview, setBackupPreview] = useState<FullBackupData | null>(null);
   const [jsonFileName, setJsonFileName] = useState('');
 
+  const isFetchingStateRef = useRef(false);
+  const hasLoadedDialogsRef = useRef(false);
+  const pollFailuresRef = useRef(0);
+
   useEffect(() => {
-    fetchState();
+    fetchState(false);
     const interval = setInterval(() => {
-      fetchState();
+      fetchState(true);
     }, 5000);
     return () => clearInterval(interval);
   }, []);
 
   useEffect(() => {
-    fetchState();
+    fetchState(true);
     if (activeTab === 'system_manager') {
       fetchGitStatus();
       fetchSystemLogs();
@@ -226,17 +222,23 @@ export default function App() {
     }));
   };
 
-  const fetchState = async () => {
+  const fetchState = async (isBackground = false) => {
+    if (isFetchingStateRef.current) return;
+    isFetchingStateRef.current = true;
     try {
       const res = await fetch('/api/state');
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
       const data: AppState = await res.json();
-      
+      pollFailuresRef.current = 0;
+
       let needsRestore = false;
       let restoredConfig = data.config;
 
       // 1. Auto-restore configuration if container restarted and wiped state on ephemeral container disk
       if (!data.config?.token || !data.config?.adminId) {
-        const backupStr = localStorage.getItem('bot_config_backup');
+        const backupStr = safeGetLocalStorage('bot_config_backup');
         if (backupStr) {
           try {
             const backupConfig = JSON.parse(backupStr);
@@ -258,12 +260,12 @@ export default function App() {
         }
       } else {
         // We have valid server-side config. Store it in localStorage as a backup
-        localStorage.setItem('bot_config_backup', JSON.stringify(data.config));
+        safeSetLocalStorage('bot_config_backup', JSON.stringify(data.config));
       }
 
       // 2. Auto-restore inventory if empty and we have a valid config token
       if ((!data.inventory || data.inventory.length === 0) && restoredConfig?.token) {
-        const backupInvStr = localStorage.getItem('bot_inventory_backup');
+        const backupInvStr = safeGetLocalStorage('bot_inventory_backup');
         if (backupInvStr) {
           try {
             const backupInv = JSON.parse(backupInvStr);
@@ -283,13 +285,13 @@ export default function App() {
           }
         }
       } else if (data.inventory && data.inventory.length > 0) {
-        // We have valid server-side inventory. Store it in localStorage as a backup
-        localStorage.setItem('bot_inventory_backup', JSON.stringify(data.inventory));
+        // Store inventory backup safely (won't throw if quota exceeded)
+        safeSetLocalStorage('bot_inventory_backup', JSON.stringify(data.inventory));
       }
 
       // 3. Auto-restore customers if empty
       if ((!data.customers || data.customers.length === 0) && restoredConfig?.token) {
-        const backupCustStr = localStorage.getItem('bot_customers_backup');
+        const backupCustStr = safeGetLocalStorage('bot_customers_backup');
         if (backupCustStr) {
           try {
             const backupCust = JSON.parse(backupCustStr);
@@ -309,13 +311,13 @@ export default function App() {
           }
         }
       } else if (data.customers && data.customers.length > 0) {
-        // We have valid server-side customers. Store it in localStorage as a backup
-        localStorage.setItem('bot_customers_backup', JSON.stringify(data.customers));
+        // Cap browser backup to latest 500 customers to prevent 5MB localStorage QuotaExceededError
+        safeSetLocalStorage('bot_customers_backup', JSON.stringify(data.customers.slice(-500)));
       }
 
       // 4. Auto-restore user rules if empty
       if ((!data.config?.userRules || data.config.userRules.length === 0) && restoredConfig?.token) {
-        const backupRulesStr = localStorage.getItem('bot_rules_backup');
+        const backupRulesStr = safeGetLocalStorage('bot_rules_backup');
         if (backupRulesStr) {
           try {
             const backupRules = JSON.parse(backupRulesStr);
@@ -335,52 +337,65 @@ export default function App() {
           }
         }
       } else if (data.config?.userRules && data.config.userRules.length > 0) {
-        localStorage.setItem('bot_rules_backup', JSON.stringify(data.config.userRules));
+        safeSetLocalStorage('bot_rules_backup', JSON.stringify(data.config.userRules));
       }
 
       if (needsRestore) {
-        // Re-fetch state once restore triggers complete
+        isFetchingStateRef.current = false;
         setTimeout(() => {
-          fetchState();
+          fetchState(false);
         }, 150);
         return;
       }
 
       setState(data);
-      
+
       const loadedApiId = data.config?.userbotApiId || '';
       const loadedApiHash = data.config?.userbotApiHash || '';
-      
-      setUserbotApiIdInput(loadedApiId);
-      setUserbotApiHashInput(loadedApiHash);
 
-      setConfig({
-        token: data.config?.token || '',
-        adminId: data.config?.adminId || '',
-        groupId: data.config?.groupId || '',
-        customerMessage: data.config?.customerMessage || '',
-        groupAccess: data.config?.groupAccess || 'all',
-        botEnabled: data.config?.botEnabled !== false,
-        disableCustomerPm: !!data.config?.disableCustomerPm,
-        userbotApiId: loadedApiId,
-        userbotApiHash: loadedApiHash,
-        userbotSession: data.config?.userbotSession || '',
-        userbotEnabled: data.config?.userbotEnabled !== false,
-        userbotGroups: data.config?.userbotGroups || '',
-        proxyUrl: data.config?.proxyUrl || '',
-        userRules: data.config?.userRules || []
-      });
+      if (!isBackground) {
+        setUserbotApiIdInput(loadedApiId);
+        setUserbotApiHashInput(loadedApiHash);
 
-      if (data.config?.userbotSession) {
-        // Fetch groups list on mount if already has session
+        setConfig({
+          token: data.config?.token || '',
+          adminId: data.config?.adminId || '',
+          groupId: data.config?.groupId || '',
+          customerMessage: data.config?.customerMessage || '',
+          groupAccess: data.config?.groupAccess || 'all',
+          botEnabled: data.config?.botEnabled !== false,
+          disableCustomerPm: !!data.config?.disableCustomerPm,
+          userbotApiId: loadedApiId,
+          userbotApiHash: loadedApiHash,
+          userbotSession: data.config?.userbotSession || '',
+          userbotEnabled: data.config?.userbotEnabled !== false,
+          userbotGroups: data.config?.userbotGroups || '',
+          proxyUrl: data.config?.proxyUrl || '',
+          userRules: data.config?.userRules || []
+        });
+      } else {
+        // In background polling, only sync live server fields (userRules & userbot session status) without wiping unsaved form inputs
+        setConfig(prev => ({
+          ...prev,
+          userRules: data.config?.userRules || [],
+          userbotSession: data.config?.userbotSession || prev.userbotSession,
+        }));
+      }
+
+      if (data.config?.userbotSession && !hasLoadedDialogsRef.current) {
+        hasLoadedDialogsRef.current = true;
         setTimeout(() => {
           fetchDialogGroups();
         }, 100);
       }
     } catch (err) {
       console.error(err);
-      showMessage('خطا در دریافت اطلاعات از سرور', 'error');
+      pollFailuresRef.current += 1;
+      if (!isBackground || pollFailuresRef.current >= 3) {
+        showMessage('خطا در دریافت اطلاعات از سرور', 'error');
+      }
     } finally {
+      isFetchingStateRef.current = false;
       setLoading(false);
     }
   };
@@ -458,7 +473,7 @@ export default function App() {
       });
       if (res.ok) {
         setState(prev => ({ ...prev, inventory: updatedInventory }));
-        localStorage.setItem('bot_inventory_backup', JSON.stringify(updatedInventory));
+        safeSetLocalStorage('bot_inventory_backup', JSON.stringify(updatedInventory));
         setManualCode('');
         setManualName('');
         setManualStock('');
@@ -488,7 +503,7 @@ export default function App() {
       });
       if (res.ok) {
         setState(prev => ({ ...prev, inventory: updatedInventory }));
-        localStorage.setItem('bot_inventory_backup', JSON.stringify(updatedInventory));
+        safeSetLocalStorage('bot_inventory_backup', JSON.stringify(updatedInventory));
         showMessage('کالا با موفقیت حذف شد', 'success');
       } else {
         showMessage('خطا در بروزرسانی لیست کالاها روی هاست', 'error');
@@ -548,7 +563,7 @@ export default function App() {
 
     setConfig(prev => ({ ...prev, userRules: updatedRules }));
     setState(prev => prev ? { ...prev, config: { ...prev.config, userRules: updatedRules } } : null);
-    localStorage.setItem('bot_rules_backup', JSON.stringify(updatedRules));
+    safeSetLocalStorage('bot_rules_backup', JSON.stringify(updatedRules));
 
     try {
       await fetch('/api/user-rules', {
@@ -580,7 +595,7 @@ export default function App() {
 
     setConfig(prev => ({ ...prev, userRules: updatedRules }));
     setState(prev => prev ? { ...prev, config: { ...prev.config, userRules: updatedRules } } : null);
-    localStorage.setItem('bot_rules_backup', JSON.stringify(updatedRules));
+    safeSetLocalStorage('bot_rules_backup', JSON.stringify(updatedRules));
 
     try {
       await fetch('/api/user-rules', {
@@ -601,7 +616,7 @@ export default function App() {
 
     setConfig(prev => ({ ...prev, userRules: updatedRules }));
     setState(prev => prev ? { ...prev, config: { ...prev.config, userRules: updatedRules } } : null);
-    localStorage.setItem('bot_rules_backup', JSON.stringify(updatedRules));
+    safeSetLocalStorage('bot_rules_backup', JSON.stringify(updatedRules));
 
     if (editingRuleId === ruleId) {
       setRuleTarget('');
@@ -798,21 +813,21 @@ export default function App() {
 
       const data = await res.json();
       if (res.ok && data.success) {
-        // Sync local storage backups
+        // Sync local storage backups safely
         if (backupPreview.inventory && backupPreview.inventory.length > 0) {
-          localStorage.setItem('bot_inventory_backup', JSON.stringify(backupPreview.inventory));
+          safeSetLocalStorage('bot_inventory_backup', JSON.stringify(backupPreview.inventory));
         }
         if (backupPreview.userRules && backupPreview.userRules.length > 0) {
-          localStorage.setItem('bot_rules_backup', JSON.stringify(backupPreview.userRules));
+          safeSetLocalStorage('bot_rules_backup', JSON.stringify(backupPreview.userRules));
         }
         if (backupPreview.config && backupPreview.config.token) {
-          localStorage.setItem('bot_config_backup', JSON.stringify({ ...config, ...backupPreview.config }));
+          safeSetLocalStorage('bot_config_backup', JSON.stringify({ ...config, ...backupPreview.config }));
         }
 
         showMessage('🎉 بازگردانی اطلاعات پشتیبان با موفقیت کامل انجام شد!', 'success');
         setBackupPreview(null);
         setJsonFileName('');
-        await fetchState();
+        await fetchState(false);
       } else {
         showMessage(data.error || 'خطا در اعمال نسخه پشتیبان روی سرور', 'error');
       }
@@ -837,8 +852,9 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(configPayload),
       });
-      const data = await res.json();
-      await fetchState();
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await res.json();
+      await fetchState(false);
       showMessage('تنظیمات با موفقیت ذخیره شد!', 'success');
     } catch (err) {
       showMessage('خطا در ذخیره تنظیمات', 'error');
