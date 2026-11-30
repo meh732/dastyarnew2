@@ -3868,6 +3868,13 @@ app.post("/api/userbot/verify-code", async (req, res) => {
 app.post("/api/userbot/logout", async (req, res) => {
   try {
     await stopUserbot();
+    for (const [, pending] of pendingUserbots) {
+      try { await pending.client.disconnect(); } catch {}
+    }
+    pendingUserbots.clear();
+    userbotChatCache.clear();
+    userbotSenderCache.clear();
+    cachedDialogsResult = null;
 
     state.config.userbotApiId = undefined;
     state.config.userbotApiHash = undefined;
@@ -4098,7 +4105,7 @@ app.get("/api/health", (req, res) => {
 
 // Git Status & System Diagnostics
 app.get("/api/system/git-status", (req, res) => {
-  const envRepo = process.env.GITHUB_REPO_URL || "https://github.com/meh732/-.git";
+  const envRepo = process.env.GITHUB_REPO_URL || "https://github.com/meh732/dastyarnew2.git";
   let remoteUrl = envRepo;
   let branch = "main";
   let commitHash = "";

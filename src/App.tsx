@@ -1085,8 +1085,9 @@ export default function App() {
         setUserbotCodeLength(data.codeLength || null);
         showMessage('کد تایید با موفقیت ارسال شد!', 'success');
       } else {
-        setUserbotStatusMsg(data.error || 'خطا در ارسال کد تایید');
-        showMessage(data.error || 'خطا در ارسال کد تایید', 'error');
+        const errMsg = data?.error || `خطا در ارسال کد تایید (کد ${res.status})`;
+        setUserbotStatusMsg(errMsg);
+        showMessage(errMsg, 'error');
       }
     } catch (e: any) {
       const errDetail = e?.message && !String(e.message).includes('Failed to fetch')
@@ -1545,10 +1546,17 @@ export default function App() {
                       <div className="space-y-4">
                         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-white p-4 rounded-lg border border-purple-200">
                           <div>
-                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-green-50 text-green-700 border border-green-200">
-                              <span className="w-2 h-2 rounded-full bg-green-500 animate-pulse"></span>
-                              فعال و متصل به تلگرام
-                            </span>
+                            {state.userbotConnected !== false ? (
+                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-green-50 text-green-700 border border-green-200">
+                                <span className="w-2 h-2 rounded-full bg-green-500 animate-pulse"></span>
+                                فعال و متصل به تلگرام
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                                <span className="w-2 h-2 rounded-full bg-amber-500"></span>
+                                نشست ذخیره شده (در حال اتصال یا نیازمند خروج و ورود مجدد)
+                              </span>
+                            )}
                             <p className="text-xs text-gray-500 mt-2">
                               ربات کاربری فعال شده است و با موفقیت در پس‌زمینه سرور اطلاعات گروه‌ها را بررسی می‌کند.
                             </p>
