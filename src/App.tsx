@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import * as XLSX from 'xlsx';
 import { 
   Bot, Upload, Settings, List, Save, Play, Square, Server, CheckCircle2, 
@@ -8,22 +8,6 @@ import {
   HardDrive, Cpu, Activity, ExternalLink, ArrowDownToLine, Wrench
 } from 'lucide-react';
 import type { AppState, BotConfig, InventoryItem, CustomerRequest, UserRule, FullBackupData, GitStatusInfo, SystemLogEntry } from './types';
-
-const safeGetLocalStorage = (key: string): string | null => {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-};
-
-const safeSetLocalStorage = (key: string, value: string): void => {
-  try {
-    localStorage.setItem(key, value);
-  } catch (err) {
-    console.warn(`localStorage setItem skipped for "${key}":`, err);
-  }
-};
 
 const normalizePersianArabicNumbers = (str: string | undefined | null): string => {
   if (!str) return "";
@@ -44,16 +28,8 @@ const normalizeLettersAndNumbers = (str: string | undefined | null): string => {
   
   // 1. Normalize Persian/Arabic numbers to English
   let res = normalizePersianArabicNumbers(str).toLowerCase();
-
-  // 2. Normalize Arabic letter variants to Persian/English standard
-  res = res
-    .replace(/ك/g, 'ک')
-    .replace(/[يى]/g, 'ی')
-    .replace(/ة/g, 'ه')
-    .replace(/ؤ/g, 'و')
-    .replace(/[إأآء]/g, 'ا');
   
-  // 3. Normalize common Persian phonetic spellings of English letters (do this first to match multi-char sequences)
+  // 2. Normalize common Persian phonetic spellings of English letters (do this first to match multi-char sequences)
   res = res
     .replace(/ایکس/g, 'x')
     .replace(/اچ/g, 'h')
@@ -69,6 +45,38 @@ const normalizeLettersAndNumbers = (str: string | undefined | null): string => {
     .replace(/ال/g, 'l')
     .replace(/ار/g, 'r')
     .replace(/اس/g, 's');
+
+  // 3. Normalize single interchangeable Persian letters to English (both phonetic and layout-based)
+  res = res
+    .replace(/پ/g, 'p')
+    .replace(/ک/g, 'k')
+    .replace(/ی/g, 'y')
+    .replace(/م/g, 'm')
+    .replace(/ه/g, 'h')
+    .replace(/د/g, 'd')
+    .replace(/ت/g, 't')
+    .replace(/ن/g, 'n')
+    .replace(/ب/g, 'b')
+    .replace(/ج/g, 'j')
+    .replace(/س/g, 's')
+    .replace(/ر/g, 'r')
+    .replace(/ل/g, 'l')
+    .replace(/و/g, 'v')
+    .replace(/چ/g, 'ch')
+    .replace(/ف/g, 'f')
+    .replace(/ق/g, 'q')
+    .replace(/گ/g, 'g')
+    .replace(/ص/g, 'w')
+    .replace(/ث/g, 'e')
+    .replace(/غ/g, 'g')
+    .replace(/ع/g, 'u')
+    .replace(/خ/g, 'o') // physically 'o' is very common
+    .replace(/ح/g, 'p') // physically 'p' is very common
+    .replace(/ش/g, 'a') // physically 'a' is very common
+    .replace(/ظ/g, 'z')
+    .replace(/ط/g, 'x') // physically 'x'
+    .replace(/ز/g, 'z')
+    .replace(/ذ/g, 'b'); // physically 'b'
 
   // 4. Normalize letter 'o' / 'O' to '0' (zero) since 'o' is never used in auto OEM part numbers
   res = res.replace(/o/g, '0');
@@ -134,18 +142,11 @@ export default function App() {
   const [userbotCodeInput, setUserbotCodeInput] = useState('');
   const [userbot2FaInput, setUserbot2FaInput] = useState('');
   const [userbotStatusMsg, setUserbotStatusMsg] = useState('');
-  const [userbotStatusIsError, setUserbotStatusIsError] = useState(false);
   const [userbotIsConnecting, setUserbotIsConnecting] = useState(false);
   const [userbotUseBypass, setUserbotUseBypass] = useState(true);
   const [userbotSentCodeType, setUserbotSentCodeType] = useState<string | null>(null);
   const [userbotEmailPattern, setUserbotEmailPattern] = useState<string | null>(null);
   const [userbotCodeLength, setUserbotCodeLength] = useState<number | null>(null);
-  const [userbotPendingAuth, setUserbotPendingAuth] = useState<{
-    phoneCodeHash?: string;
-    tempSession?: string;
-    apiId?: string;
-    apiHash?: string;
-  } | null>(null);
 
   // Userbot Dialogs selection states
   const [dialogGroups, setDialogGroups] = useState<Array<{ id: string, title: string, username?: string, isChannel?: boolean }>>([]);
@@ -174,44 +175,33 @@ export default function App() {
   const [backupPreview, setBackupPreview] = useState<FullBackupData | null>(null);
   const [jsonFileName, setJsonFileName] = useState('');
 
-  const isFetchingStateRef = useRef(false);
-  const hasLoadedDialogsRef = useRef(false);
-  const pollFailuresRef = useRef(0);
-
   useEffect(() => {
-    fetchState(false);
+    fetchState();
     const interval = setInterval(() => {
-      fetchState(true);
+      fetchState();
     }, 5000);
     return () => clearInterval(interval);
   }, []);
 
   useEffect(() => {
-    fetchState(true);
+    fetchState();
     if (activeTab === 'system_manager') {
       fetchGitStatus();
       fetchSystemLogs();
     }
   }, [activeTab]);
 
-  const fetchDialogGroups = async () => {
-    setIsLoadingDialogs(true);
+  const fetchDialogGroups = async (force = false) => {
+    if (dialogGroups.length === 0 || force) {
+      setIsLoadingDialogs(true);
+    }
     try {
-      const res = await fetch('/api/userbot/dialogs');
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 401 || data?.sessionExpired) {
-        setDialogGroups([]);
-        hasLoadedDialogsRef.current = false;
-        setUserbotStep('request_code');
-        setUserbotPendingAuth(null);
-        setUserbotStatusIsError(true);
-        setUserbotStatusMsg(data?.error || 'نشست قبلی تلگرام منقضی یا خارج شده است. لطفاً مجدداً شماره خود را وارد کنید.');
-        showMessage(data?.error || 'نشست قبلی تلگرام منقضی شده است. لطفاً مجدداً وارد شوید.', 'error');
-        await fetchState(false);
-        return;
-      }
-      if (res.ok && data.success && data.groups) {
-        setDialogGroups(data.groups);
+      const res = await fetch(`/api/userbot/dialogs${force ? '?force=true' : ''}`);
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success && data.groups) {
+          setDialogGroups(data.groups);
+        }
       }
     } catch (err) {
       console.error("Failed to load userbot dialogs:", err);
@@ -238,23 +228,17 @@ export default function App() {
     }));
   };
 
-  const fetchState = async (isBackground = false) => {
-    if (isFetchingStateRef.current) return;
-    isFetchingStateRef.current = true;
+  const fetchState = async () => {
     try {
       const res = await fetch('/api/state');
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
-      }
       const data: AppState = await res.json();
-      pollFailuresRef.current = 0;
-
+      
       let needsRestore = false;
       let restoredConfig = data.config;
 
       // 1. Auto-restore configuration if container restarted and wiped state on ephemeral container disk
       if (!data.config?.token || !data.config?.adminId) {
-        const backupStr = safeGetLocalStorage('bot_config_backup');
+        const backupStr = localStorage.getItem('bot_config_backup');
         if (backupStr) {
           try {
             const backupConfig = JSON.parse(backupStr);
@@ -276,12 +260,12 @@ export default function App() {
         }
       } else {
         // We have valid server-side config. Store it in localStorage as a backup
-        safeSetLocalStorage('bot_config_backup', JSON.stringify(data.config));
+        localStorage.setItem('bot_config_backup', JSON.stringify(data.config));
       }
 
       // 2. Auto-restore inventory if empty and we have a valid config token
       if ((!data.inventory || data.inventory.length === 0) && restoredConfig?.token) {
-        const backupInvStr = safeGetLocalStorage('bot_inventory_backup');
+        const backupInvStr = localStorage.getItem('bot_inventory_backup');
         if (backupInvStr) {
           try {
             const backupInv = JSON.parse(backupInvStr);
@@ -301,13 +285,13 @@ export default function App() {
           }
         }
       } else if (data.inventory && data.inventory.length > 0) {
-        // Store inventory backup safely (won't throw if quota exceeded)
-        safeSetLocalStorage('bot_inventory_backup', JSON.stringify(data.inventory));
+        // We have valid server-side inventory. Store it in localStorage as a backup
+        localStorage.setItem('bot_inventory_backup', JSON.stringify(data.inventory));
       }
 
       // 3. Auto-restore customers if empty
       if ((!data.customers || data.customers.length === 0) && restoredConfig?.token) {
-        const backupCustStr = safeGetLocalStorage('bot_customers_backup');
+        const backupCustStr = localStorage.getItem('bot_customers_backup');
         if (backupCustStr) {
           try {
             const backupCust = JSON.parse(backupCustStr);
@@ -327,13 +311,13 @@ export default function App() {
           }
         }
       } else if (data.customers && data.customers.length > 0) {
-        // Cap browser backup to latest 500 customers to prevent 5MB localStorage QuotaExceededError
-        safeSetLocalStorage('bot_customers_backup', JSON.stringify(data.customers.slice(-500)));
+        // We have valid server-side customers. Store it in localStorage as a backup
+        localStorage.setItem('bot_customers_backup', JSON.stringify(data.customers));
       }
 
       // 4. Auto-restore user rules if empty
       if ((!data.config?.userRules || data.config.userRules.length === 0) && restoredConfig?.token) {
-        const backupRulesStr = safeGetLocalStorage('bot_rules_backup');
+        const backupRulesStr = localStorage.getItem('bot_rules_backup');
         if (backupRulesStr) {
           try {
             const backupRules = JSON.parse(backupRulesStr);
@@ -353,70 +337,52 @@ export default function App() {
           }
         }
       } else if (data.config?.userRules && data.config.userRules.length > 0) {
-        safeSetLocalStorage('bot_rules_backup', JSON.stringify(data.config.userRules));
+        localStorage.setItem('bot_rules_backup', JSON.stringify(data.config.userRules));
       }
 
       if (needsRestore) {
-        isFetchingStateRef.current = false;
+        // Re-fetch state once restore triggers complete
         setTimeout(() => {
-          fetchState(false);
+          fetchState();
         }, 150);
         return;
       }
 
       setState(data);
-
+      
       const loadedApiId = data.config?.userbotApiId || '';
       const loadedApiHash = data.config?.userbotApiHash || '';
+      
+      setUserbotApiIdInput(loadedApiId);
+      setUserbotApiHashInput(loadedApiHash);
 
-      if (!isBackground) {
-        setUserbotApiIdInput(loadedApiId);
-        setUserbotApiHashInput(loadedApiHash);
+      setConfig({
+        token: data.config?.token || '',
+        adminId: data.config?.adminId || '',
+        groupId: data.config?.groupId || '',
+        customerMessage: data.config?.customerMessage || '',
+        groupAccess: data.config?.groupAccess || 'all',
+        botEnabled: data.config?.botEnabled !== false,
+        disableCustomerPm: !!data.config?.disableCustomerPm,
+        userbotApiId: loadedApiId,
+        userbotApiHash: loadedApiHash,
+        userbotSession: data.config?.userbotSession || '',
+        userbotEnabled: data.config?.userbotEnabled !== false,
+        userbotGroups: data.config?.userbotGroups || '',
+        proxyUrl: data.config?.proxyUrl || '',
+        userRules: data.config?.userRules || []
+      });
 
-        setConfig({
-          token: data.config?.token || '',
-          adminId: data.config?.adminId || '',
-          groupId: data.config?.groupId || '',
-          customerMessage: data.config?.customerMessage || '',
-          groupAccess: data.config?.groupAccess || 'all',
-          botEnabled: data.config?.botEnabled !== false,
-          disableCustomerPm: !!data.config?.disableCustomerPm,
-          userbotApiId: loadedApiId,
-          userbotApiHash: loadedApiHash,
-          userbotSession: data.config?.userbotSession || '',
-          userbotEnabled: data.config?.userbotEnabled !== false,
-          userbotGroups: data.config?.userbotGroups || '',
-          proxyUrl: data.config?.proxyUrl || '',
-          userRules: data.config?.userRules || []
-        });
-      } else {
-        // In background polling, only sync live server fields (userRules & userbot session status) without wiping unsaved form inputs
-        const serverSession = data.config?.userbotSession || '';
-        setConfig(prev => ({
-          ...prev,
-          userRules: data.config?.userRules || [],
-          userbotSession: serverSession,
-          userbotEnabled: serverSession ? prev.userbotEnabled : (data.config?.userbotEnabled !== false),
-        }));
-        if (!serverSession) {
-          hasLoadedDialogsRef.current = false;
-        }
-      }
-
-      if (data.config?.userbotSession && !hasLoadedDialogsRef.current) {
-        hasLoadedDialogsRef.current = true;
+      if (data.config?.userbotSession && dialogGroups.length === 0) {
+        // Fetch groups list once on mount if session exists and list not loaded yet
         setTimeout(() => {
-          fetchDialogGroups();
+          fetchDialogGroups(false);
         }, 100);
       }
     } catch (err) {
       console.error(err);
-      pollFailuresRef.current += 1;
-      if (!isBackground || pollFailuresRef.current >= 3) {
-        showMessage('خطا در دریافت اطلاعات از سرور', 'error');
-      }
+      showMessage('خطا در دریافت اطلاعات از سرور', 'error');
     } finally {
-      isFetchingStateRef.current = false;
       setLoading(false);
     }
   };
@@ -494,7 +460,7 @@ export default function App() {
       });
       if (res.ok) {
         setState(prev => ({ ...prev, inventory: updatedInventory }));
-        safeSetLocalStorage('bot_inventory_backup', JSON.stringify(updatedInventory));
+        localStorage.setItem('bot_inventory_backup', JSON.stringify(updatedInventory));
         setManualCode('');
         setManualName('');
         setManualStock('');
@@ -524,7 +490,7 @@ export default function App() {
       });
       if (res.ok) {
         setState(prev => ({ ...prev, inventory: updatedInventory }));
-        safeSetLocalStorage('bot_inventory_backup', JSON.stringify(updatedInventory));
+        localStorage.setItem('bot_inventory_backup', JSON.stringify(updatedInventory));
         showMessage('کالا با موفقیت حذف شد', 'success');
       } else {
         showMessage('خطا در بروزرسانی لیست کالاها روی هاست', 'error');
@@ -584,7 +550,7 @@ export default function App() {
 
     setConfig(prev => ({ ...prev, userRules: updatedRules }));
     setState(prev => prev ? { ...prev, config: { ...prev.config, userRules: updatedRules } } : null);
-    safeSetLocalStorage('bot_rules_backup', JSON.stringify(updatedRules));
+    localStorage.setItem('bot_rules_backup', JSON.stringify(updatedRules));
 
     try {
       await fetch('/api/user-rules', {
@@ -616,7 +582,7 @@ export default function App() {
 
     setConfig(prev => ({ ...prev, userRules: updatedRules }));
     setState(prev => prev ? { ...prev, config: { ...prev.config, userRules: updatedRules } } : null);
-    safeSetLocalStorage('bot_rules_backup', JSON.stringify(updatedRules));
+    localStorage.setItem('bot_rules_backup', JSON.stringify(updatedRules));
 
     try {
       await fetch('/api/user-rules', {
@@ -637,7 +603,7 @@ export default function App() {
 
     setConfig(prev => ({ ...prev, userRules: updatedRules }));
     setState(prev => prev ? { ...prev, config: { ...prev.config, userRules: updatedRules } } : null);
-    safeSetLocalStorage('bot_rules_backup', JSON.stringify(updatedRules));
+    localStorage.setItem('bot_rules_backup', JSON.stringify(updatedRules));
 
     if (editingRuleId === ruleId) {
       setRuleTarget('');
@@ -789,9 +755,8 @@ export default function App() {
           ? parsed.userRules.length 
           : (Array.isArray(parsed.config?.userRules) ? parsed.config.userRules.length : 0);
         const custCount = Array.isArray(parsed.customers) ? parsed.customers.length : 0;
-        const groupsCount = Array.isArray(parsed.groups) ? parsed.groups.length : 0;
 
-        if (invCount === 0 && rulesCount === 0 && custCount === 0 && groupsCount === 0 && !parsed.config) {
+        if (invCount === 0 && rulesCount === 0 && !parsed.config) {
           throw new Error('فایل JSON شامل اطلاعات سازگار با ساختار پشتیبان ربات نمی‌باشد.');
         }
 
@@ -804,7 +769,7 @@ export default function App() {
             inventoryCount: invCount,
             userRulesCount: rulesCount,
             customersCount: custCount,
-            groupsCount
+            groupsCount: Array.isArray(parsed.groups) ? parsed.groups.length : 0
           },
           inventory: parsed.inventory || [],
           userRules: parsed.userRules || parsed.config?.userRules || [],
@@ -833,44 +798,29 @@ export default function App() {
         body: JSON.stringify(backupPreview),
       });
 
-      const rawText = await res.text();
-      let data: any = null;
-      try {
-        data = rawText ? JSON.parse(rawText) : {};
-      } catch {
-        throw new Error(`پاسخ نامعتبر از سرور (${res.status})`);
-      }
-
-      if (res.ok && data?.success) {
-        // Sync local storage backups safely
+      const data = await res.json();
+      if (res.ok && data.success) {
+        // Sync local storage backups
         if (backupPreview.inventory && backupPreview.inventory.length > 0) {
-          safeSetLocalStorage('bot_inventory_backup', JSON.stringify(backupPreview.inventory));
+          localStorage.setItem('bot_inventory_backup', JSON.stringify(backupPreview.inventory));
         }
         if (backupPreview.userRules && backupPreview.userRules.length > 0) {
-          safeSetLocalStorage('bot_rules_backup', JSON.stringify(backupPreview.userRules));
+          localStorage.setItem('bot_rules_backup', JSON.stringify(backupPreview.userRules));
         }
         if (backupPreview.config && backupPreview.config.token) {
-          safeSetLocalStorage('bot_config_backup', JSON.stringify({ ...config, ...backupPreview.config }));
+          localStorage.setItem('bot_config_backup', JSON.stringify({ ...config, ...backupPreview.config }));
         }
 
-        hasLoadedDialogsRef.current = false;
-        setDialogGroups([]);
-        if (data.userbotSessionCleared) {
-          setUserbotStep('request_code');
-          setUserbotStatusMsg('نشست قبلی ربات کاربر در تلگرام منقضی شده بود و به صورت خودکار پاک شد. لطفاً مجدداً شماره تلفن خود را وارد کرده و کد تایید بگیرید.');
-          showMessage('پشتیبان بازیابی شد! نشست منقضی‌شده قبلی سلف‌بات پاک شد تا بتوانید دوباره وارد شوید.', 'success');
-        } else {
-          showMessage('🎉 بازگردانی اطلاعات پشتیبان با موفقیت کامل انجام شد!', 'success');
-        }
+        showMessage('🎉 بازگردانی اطلاعات پشتیبان با موفقیت کامل انجام شد!', 'success');
         setBackupPreview(null);
         setJsonFileName('');
-        await fetchState(false);
+        await fetchState();
       } else {
-        showMessage(data?.error || 'خطا در اعمال نسخه پشتیبان روی سرور', 'error');
+        showMessage(data.error || 'خطا در اعمال نسخه پشتیبان روی سرور', 'error');
       }
     } catch (err: any) {
       console.error(err);
-      showMessage(err?.message || 'خطا در برقراری ارتباط با سرور برای بازگردانی', 'error');
+      showMessage('خطا در برقراری ارتباط با سرور برای بازگردانی', 'error');
     } finally {
       setIsRestoringBackup(false);
     }
@@ -889,9 +839,8 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(configPayload),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      await res.json();
-      await fetchState(false);
+      const data = await res.json();
+      await fetchState();
       showMessage('تنظیمات با موفقیت ذخیره شد!', 'success');
     } catch (err) {
       showMessage('خطا در ذخیره تنظیمات', 'error');
@@ -1053,55 +1002,22 @@ export default function App() {
       return;
     }
     setUserbotIsConnecting(true);
-    setUserbotStatusIsError(false);
     setUserbotStatusMsg('درحال ارسال کد تایید...');
     setUserbotSentCodeType(null);
     setUserbotEmailPattern(null);
     setUserbotCodeLength(null);
-    setUserbotPendingAuth(null);
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 35000);
     try {
-      const apiIdToSend = userbotUseBypass ? "" : userbotApiIdInput.trim();
-      const apiHashToSend = userbotUseBypass ? "" : userbotApiHashInput.trim();
       const res = await fetch('/api/userbot/send-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
         body: JSON.stringify({
-          apiId: apiIdToSend,
-          apiHash: apiHashToSend,
+          apiId: userbotUseBypass ? "" : userbotApiIdInput.trim(),
+          apiHash: userbotUseBypass ? "" : userbotApiHashInput.trim(),
           phoneNumber: userbotPhone.trim()
         }),
       });
-      const rawText = await res.text();
-      let data: any = {};
-      try {
-        data = rawText ? JSON.parse(rawText) : {};
-      } catch {
-        throw new Error(`پاسخ نامعتبر از سرور (کد ${res.status})`);
-      }
+      const data = await res.json();
       if (res.ok && data.success) {
-        if (data.alreadyAuthorized) {
-          setUserbotStatusIsError(false);
-          setUserbotStatusMsg(data.message || 'ربات کاربر با موفقیت متصل و فعال شد!');
-          setUserbotStep('request_code');
-          setUserbotCodeInput('');
-          setUserbot2FaInput('');
-          showMessage(data.message || 'ربات کاربر متصل شد!', 'success');
-          fetchState(false);
-          return;
-        }
-
-        if (data.normalizedPhone) {
-          setUserbotPhone(data.normalizedPhone);
-        }
-        setUserbotPendingAuth({
-          phoneCodeHash: data.phoneCodeHash,
-          tempSession: data.tempSession,
-          apiId: apiIdToSend,
-          apiHash: apiHashToSend,
-        });
         setUserbotStep('verify_code');
         
         let destinationMsg = 'کد تایید تلگرام با موفقیت ارسال شد. لطفاً آن را وارد کنید.';
@@ -1115,94 +1031,59 @@ export default function App() {
           destinationMsg = 'کد تایید به صورت پیامک (SMS) برای شما ارسال شد. لطفاً آن را در کادر زیر وارد کنید.';
         }
         
-        setUserbotStatusIsError(false);
         setUserbotStatusMsg(destinationMsg);
         setUserbotSentCodeType(data.sentCodeType || null);
         setUserbotEmailPattern(data.emailPattern || null);
         setUserbotCodeLength(data.codeLength || null);
         showMessage('کد تایید با موفقیت ارسال شد!', 'success');
       } else {
-        const errMsg = data?.error || `خطا در ارسال کد تایید (کد ${res.status})`;
-        setUserbotStatusIsError(true);
-        setUserbotStatusMsg(errMsg);
-        showMessage(errMsg, 'error');
+        setUserbotStatusMsg(data.error || 'خطا در ارسال کد تایید');
+        showMessage(data.error || 'خطا در ارسال کد تایید', 'error');
       }
-    } catch (e: any) {
-      const isAbort = e?.name === 'AbortError';
-      const errDetail = isAbort
-        ? 'مهلت زمانی پاسخ از سرور (۳۵ ثانیه) به پایان رسید. لطفاً تنظیمات پروکسی یا اینترنت سرور را بررسی کرده و دوباره تلاش کنید.'
-        : (e?.message && !String(e.message).includes('Failed to fetch')
-            ? `خطا در برقراری ارتباط با سرور: ${e.message}`
-            : 'خطا در برقراری ارتباط با سرور (سرویس سرور در حال ری‌استارت یا متوقف است).');
-      setUserbotStatusIsError(true);
-      setUserbotStatusMsg(errDetail);
-      showMessage(errDetail, 'error');
+    } catch (e) {
+      setUserbotStatusMsg('خطا در برقراری ارتباط با سرور.');
+      showMessage('خطا در برقراری ارتباط', 'error');
     } finally {
-      clearTimeout(timeoutId);
       setUserbotIsConnecting(false);
     }
   };
 
   const handleUserbotVerifyCode = async () => {
-    if (!userbotCodeInput.trim()) {
+    if (!userbotCodeInput) {
       showMessage('لطفاً کد تایید را وارد کنید.', 'error');
       return;
     }
     setUserbotIsConnecting(true);
-    setUserbotStatusIsError(false);
     setUserbotStatusMsg('در حال تایید کد و اتصال به تلگرام...');
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 35000);
     try {
       const res = await fetch('/api/userbot/verify-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
         body: JSON.stringify({
           phoneNumber: userbotPhone.trim(),
           code: userbotCodeInput.trim(),
-          password: userbot2FaInput.trim() || undefined,
-          phoneCodeHash: userbotPendingAuth?.phoneCodeHash,
-          tempSession: userbotPendingAuth?.tempSession,
-          apiId: userbotPendingAuth?.apiId,
-          apiHash: userbotPendingAuth?.apiHash,
+          password: userbot2FaInput.trim() || undefined
         }),
       });
-      const rawText = await res.text();
-      let data: any = {};
-      try {
-        data = rawText ? JSON.parse(rawText) : {};
-      } catch {
-        throw new Error(`پاسخ نامعتبر از سرور (کد ${res.status})`);
-      }
+      const data = await res.json();
       if (res.ok && data.success) {
         showMessage('ربات کاربری با موفقیت فعال شد!', 'success');
-        setUserbotStatusIsError(false);
         setUserbotStatusMsg('');
         setUserbotStep('request_code');
         setUserbotCodeInput('');
         setUserbot2FaInput('');
-        setUserbotPendingAuth(null);
-        fetchState(false);
+        fetchState();
       } else if (data.requiresPassword) {
-        setUserbotStatusIsError(false);
-        setUserbotStatusMsg('اکانت شما دارای تایید دو مرحله‌ای است. لطفاً گذرواژه ابری خود را وارد کرده و مجدداً دکمه تایید را بزنید.');
+        setUserbotStatusMsg('اکانت شما دارای تایید دو مرحله‌ای است. لطفاً گذرواژه ابری خود را وارد کنید.');
         showMessage('تایید دو مرحله‌ای الزامی است.', 'error');
       } else {
-        setUserbotStatusIsError(true);
-        setUserbotStatusMsg(data.error || `کد تایید نامعتبر است (کد ${res.status}).`);
+        setUserbotStatusMsg(data.error || 'کد تایید نامعتبر است.');
         showMessage(data.error || 'خطا در تایید کد', 'error');
       }
-    } catch (e: any) {
-      const isAbort = e?.name === 'AbortError';
-      const errDetail = isAbort
-        ? 'مهلت زمانی تایید کد (۳۵ ثانیه) به پایان رسید. لطفاً دوباره دکمه تایید را بزنید.'
-        : (e?.message || 'خطا در اتصال به سرور.');
-      setUserbotStatusIsError(true);
-      setUserbotStatusMsg(errDetail);
-      showMessage(errDetail, 'error');
+    } catch (e) {
+      setUserbotStatusMsg('خطا در اتصال به سرور.');
+      showMessage('خطا در تایید کد تایید', 'error');
     } finally {
-      clearTimeout(timeoutId);
       setUserbotIsConnecting(false);
     }
   };
@@ -1215,17 +1096,8 @@ export default function App() {
       const res = await fetch('/api/userbot/logout', { method: 'POST' });
       const data = await res.json();
       if (res.ok && data.success) {
-        hasLoadedDialogsRef.current = false;
-        setDialogGroups([]);
-        setUserbotStep('request_code');
-        setUserbotCodeInput('');
-        setUserbot2FaInput('');
-        setUserbotPendingAuth(null);
-        setUserbotStatusIsError(false);
-        setUserbotStatusMsg('');
-        setConfig(prev => ({ ...prev, userbotSession: '', userbotEnabled: false }));
         showMessage('ربات کاربر با موفقیت قطع اتصال شد.', 'success');
-        fetchState(false);
+        fetchState();
       } else {
         showMessage('خطا در قطع اتصال', 'error');
       }
@@ -1609,17 +1481,10 @@ export default function App() {
                       <div className="space-y-4">
                         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-white p-4 rounded-lg border border-purple-200">
                           <div>
-                            {state.userbotConnected !== false ? (
-                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-green-50 text-green-700 border border-green-200">
-                                <span className="w-2 h-2 rounded-full bg-green-500 animate-pulse"></span>
-                                فعال و متصل به تلگرام
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                                <span className="w-2 h-2 rounded-full bg-amber-500"></span>
-                                نشست ذخیره شده (در حال اتصال یا نیازمند خروج و ورود مجدد)
-                              </span>
-                            )}
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-green-50 text-green-700 border border-green-200">
+                              <span className="w-2 h-2 rounded-full bg-green-500 animate-pulse"></span>
+                              فعال و متصل به تلگرام
+                            </span>
                             <p className="text-xs text-gray-500 mt-2">
                               ربات کاربری فعال شده است و با موفقیت در پس‌زمینه سرور اطلاعات گروه‌ها را بررسی می‌کند.
                             </p>
@@ -1650,7 +1515,7 @@ export default function App() {
                             </div>
                             <button
                               type="button"
-                              onClick={fetchDialogGroups}
+                              onClick={() => fetchDialogGroups(true)}
                               disabled={isLoadingDialogs}
                               className="text-xs bg-purple-600 hover:bg-purple-700 text-white px-3.5 py-1.5 rounded-lg font-bold transition-all disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer text-center shadow-sm"
                             >
@@ -1669,7 +1534,7 @@ export default function App() {
                               <p className="text-xs text-gray-500">لیست گروه‌ها هنوز دریافت نشده است یا در حال حاضر خالی است.</p>
                               <button
                                 type="button"
-                                onClick={fetchDialogGroups}
+                                onClick={() => fetchDialogGroups(true)}
                                 className="text-xs bg-purple-600 hover:bg-purple-700 text-white font-bold py-1.5 px-4 rounded-lg transition-all mx-auto block mt-2 shadow-sm"
                               >
                                 دریافت و بروزرسانی لیست گروه‌ها
@@ -1859,16 +1724,14 @@ export default function App() {
                           </div>
                         ) : (
                           <div className="bg-white p-4 rounded-lg border border-purple-200 space-y-4">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <span className="text-xs font-bold text-purple-700 block">
-                                  📥 تایید هویت تلگرام {userbotPhone ? <span className="font-mono text-gray-600" dir="ltr">({userbotPhone})</span> : null}
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-bold text-purple-700 block">📥 تایید هویت دو مرحله‌ای تلگرام</span>
+                              {userbotSentCodeType === 'auth.SentCodeTypeEmailCode' && (
+                                <span className="bg-amber-100 text-amber-800 text-[10px] px-2.5 py-0.5 rounded-full font-bold">
+                                  ارسال شده به ایمیل
                                 </span>
-                                {userbotSentCodeType === 'auth.SentCodeTypeEmailCode' && (
-                                  <span className="bg-amber-100 text-amber-800 text-[10px] px-2.5 py-0.5 rounded-full font-bold">
-                                    ارسال شده به ایمیل
-                                  </span>
-                                )}
-                              </div>
+                              )}
+                            </div>
                             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                               <div>
                                 <label className="block text-xs font-bold text-gray-700 mb-1.5">
@@ -1876,12 +1739,8 @@ export default function App() {
                                 </label>
                                 <input
                                   type="text"
-                                  inputMode="numeric"
-                                  autoComplete="one-time-code"
-                                  dir="ltr"
                                   value={userbotCodeInput}
                                   onChange={e => setUserbotCodeInput(e.target.value)}
-                                  onKeyDown={e => { if (e.key === 'Enter' && !userbotIsConnecting) { e.preventDefault(); handleUserbotVerifyCode(); } }}
                                   placeholder={userbotSentCodeType === 'auth.SentCodeTypeEmailCode' ? 'کد ارسالی به ایمیل شما' : 'کد پیامک یا پیام تلگرام'}
                                   className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 text-center font-mono text-sm"
                                 />
@@ -1890,10 +1749,8 @@ export default function App() {
                                 <label className="block text-xs font-bold text-gray-700 mb-1.5">رمز عبور دو مرحله‌ای (گذرواژه ابری) <span className="text-gray-400 font-normal">(در صورت فعال بودن)</span></label>
                                 <input
                                   type="password"
-                                  dir="ltr"
                                   value={userbot2FaInput}
                                   onChange={e => setUserbot2FaInput(e.target.value)}
-                                  onKeyDown={e => { if (e.key === 'Enter' && !userbotIsConnecting) { e.preventDefault(); handleUserbotVerifyCode(); } }}
                                   placeholder="گذرواژه تایید دو مرحله‌ای"
                                   className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 text-center font-mono text-sm"
                                 />
@@ -1911,11 +1768,9 @@ export default function App() {
                                   type="button"
                                   onClick={() => {
                                     setUserbotStep('request_code');
-                                    setUserbotStatusIsError(false);
                                     setUserbotStatusMsg('');
                                     setUserbotCodeInput('');
                                     setUserbot2FaInput('');
-                                    setUserbotPendingAuth(null);
                                     setUserbotSentCodeType(null);
                                     setUserbotEmailPattern(null);
                                     setUserbotCodeLength(null);
@@ -1930,12 +1785,8 @@ export default function App() {
                         )}
 
                         {userbotStatusMsg && (
-                          <p className={`text-xs font-bold p-2.5 rounded-lg border ${
-                            userbotStatusIsError
-                              ? 'text-rose-700 bg-rose-50 border-rose-200'
-                              : 'text-purple-700 bg-purple-50 border-purple-100'
-                          }`}>
-                            {userbotStatusIsError ? '⚠️' : 'ℹ️'} {userbotStatusMsg}
+                          <p className="text-xs font-bold text-purple-700 bg-purple-50 p-2.5 rounded-lg border border-purple-100">
+                            ℹ️ {userbotStatusMsg}
                           </p>
                         )}
                       </div>

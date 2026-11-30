@@ -120,15 +120,9 @@ fast_update() {
     fi
 
     echo -e "${BLUE}⚡ [3/3] Fast compiling bundle...${NC}"
-    if [ -f "$INSTALL_DIR/.env" ]; then
-        sed -i '/^NODE_ENV=/d' "$INSTALL_DIR/.env" 2>/dev/null || true
-    fi
-    SKIP_CLIENT_BUILD=true npm run build || echo -e "${YELLOW}[OK] Using pre-compiled dist bundle from GitHub.${NC}"
+    npm run build
 
-    systemctl stop ${SERVICE_NAME} 2>/dev/null || true
-    pkill -f "$INSTALL_DIR/dist/server.cjs" 2>/dev/null || true
-    sleep 1
-    systemctl start ${SERVICE_NAME}
+    systemctl restart ${SERVICE_NAME}
     echo -e "\n${GREEN}🚀 [SUCCESS] Updated and service restarted in Turbo mode (under 5 seconds)!${NC}\n"
 }
 
@@ -163,6 +157,7 @@ PROXY_URL=$PROXY_URL
 BOT_TOKEN=$BOT_TOKEN
 ADMIN_ID=$ADMIN_ID
 GITHUB_REPO_URL=$REPO_URL
+NODE_ENV=production
 EOF
 
     # Create systemd service
@@ -188,10 +183,7 @@ EOF
 
     systemctl daemon-reload
     systemctl enable ${SERVICE_NAME}
-    systemctl stop ${SERVICE_NAME} 2>/dev/null || true
-    pkill -f "$INSTALL_DIR/dist/server.cjs" 2>/dev/null || true
-    sleep 1
-    systemctl start ${SERVICE_NAME}
+    systemctl restart ${SERVICE_NAME}
 
     # Symlink manager shortcut command
     ln -sf "$INSTALL_DIR/install.sh" /usr/local/bin/inventory-bot
@@ -308,10 +300,7 @@ manage_menu() {
             ;;
         3)
             check_root
-            systemctl stop ${SERVICE_NAME} 2>/dev/null || true
-            pkill -f "$INSTALL_DIR/dist/server.cjs" 2>/dev/null || true
-            sleep 1
-            systemctl start ${SERVICE_NAME}
+            systemctl restart ${SERVICE_NAME}
             echo -e "${GREEN}Service restarted.${NC}"
             ;;
         4)
