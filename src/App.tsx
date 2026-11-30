@@ -134,11 +134,18 @@ export default function App() {
   const [userbotCodeInput, setUserbotCodeInput] = useState('');
   const [userbot2FaInput, setUserbot2FaInput] = useState('');
   const [userbotStatusMsg, setUserbotStatusMsg] = useState('');
+  const [userbotStatusIsError, setUserbotStatusIsError] = useState(false);
   const [userbotIsConnecting, setUserbotIsConnecting] = useState(false);
   const [userbotUseBypass, setUserbotUseBypass] = useState(true);
   const [userbotSentCodeType, setUserbotSentCodeType] = useState<string | null>(null);
   const [userbotEmailPattern, setUserbotEmailPattern] = useState<string | null>(null);
   const [userbotCodeLength, setUserbotCodeLength] = useState<number | null>(null);
+  const [userbotPendingAuth, setUserbotPendingAuth] = useState<{
+    phoneCodeHash?: string;
+    tempSession?: string;
+    apiId?: string;
+    apiHash?: string;
+  } | null>(null);
 
   // Userbot Dialogs selection states
   const [dialogGroups, setDialogGroups] = useState<Array<{ id: string, title: string, username?: string, isChannel?: boolean }>>([]);
@@ -196,6 +203,8 @@ export default function App() {
         setDialogGroups([]);
         hasLoadedDialogsRef.current = false;
         setUserbotStep('request_code');
+        setUserbotPendingAuth(null);
+        setUserbotStatusIsError(true);
         setUserbotStatusMsg(data?.error || 'نشست قبلی تلگرام منقضی یا خارج شده است. لطفاً مجدداً شماره خود را وارد کنید.');
         showMessage(data?.error || 'نشست قبلی تلگرام منقضی شده است. لطفاً مجدداً وارد شوید.', 'error');
         await fetchState(false);
@@ -1044,17 +1053,24 @@ export default function App() {
       return;
     }
     setUserbotIsConnecting(true);
+    setUserbotStatusIsError(false);
     setUserbotStatusMsg('درحال ارسال کد تایید...');
     setUserbotSentCodeType(null);
     setUserbotEmailPattern(null);
     setUserbotCodeLength(null);
+    setUserbotPendingAuth(null);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 35000);
     try {
+      const apiIdToSend = userbotUseBypass ? "" : userbotApiIdInput.trim();
+      const apiHashToSend = userbotUseBypass ? "" : userbotApiHashInput.trim();
       const res = await fetch('/api/userbot/send-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
-          apiId: userbotUseBypass ? "" : userbotApiIdInput.trim(),
-          apiHash: userbotUseBypass ? "" : userbotApiHashInput.trim(),
+          apiId: apiIdToSend,
+          apiHash: apiHashToSend,
           phoneNumber: userbotPhone.trim()
         }),
       });
@@ -1066,6 +1082,26 @@ export default function App() {
         throw new Error(`پاسخ نامعتبر از سرور (کد ${res.status})`);
       }
       if (res.ok && data.success) {
+        if (data.alreadyAuthorized) {
+          setUserbotStatusIsError(false);
+          setUserbotStatusMsg(data.message || 'ربات کاربر با موفقیت متصل و فعال شد!');
+          setUserbotStep('request_code');
+          setUserbotCodeInput('');
+          setUserbot2FaInput('');
+          showMessage(data.message || 'ربات کاربر متصل شد!', 'success');
+          fetchState(false);
+          return;
+        }
+
+        if (data.normalizedPhone) {
+          setUserbotPhone(data.normalizedPhone);
+        }
+        setUserbotPendingAuth({
+          phoneCodeHash: data.phoneCodeHash,
+          tempSession: data.tempSession,
+          apiId: apiIdToSend,
+          apiHash: apiHashToSend,
+        });
         setUserbotStep('verify_code');
         
         let destinationMsg = 'کد تایید تلگرام با موفقیت ارسال شد. لطفاً آن را وارد کنید.';
@@ -1079,6 +1115,7 @@ export default function App() {
           destinationMsg = 'کد تایید به صورت پیامک (SMS) برای شما ارسال شد. لطفاً آن را در کادر زیر وارد کنید.';
         }
         
+        setUserbotStatusIsError(false);
         setUserbotStatusMsg(destinationMsg);
         setUserbotSentCodeType(data.sentCodeType || null);
         setUserbotEmailPattern(data.emailPattern || null);
@@ -1086,35 +1123,49 @@ export default function App() {
         showMessage('کد تایید با موفقیت ارسال شد!', 'success');
       } else {
         const errMsg = data?.error || `خطا در ارسال کد تایید (کد ${res.status})`;
+        setUserbotStatusIsError(true);
         setUserbotStatusMsg(errMsg);
         showMessage(errMsg, 'error');
       }
     } catch (e: any) {
-      const errDetail = e?.message && !String(e.message).includes('Failed to fetch')
-        ? `خطا در برقراری ارتباط با سرور: ${e.message}`
-        : 'خطا در برقراری ارتباط با سرور (سرویس سرور در حال ری‌استارت یا متوقف است).';
+      const isAbort = e?.name === 'AbortError';
+      const errDetail = isAbort
+        ? 'مهلت زمانی پاسخ از سرور (۳۵ ثانیه) به پایان رسید. لطفاً تنظیمات پروکسی یا اینترنت سرور را بررسی کرده و دوباره تلاش کنید.'
+        : (e?.message && !String(e.message).includes('Failed to fetch')
+            ? `خطا در برقراری ارتباط با سرور: ${e.message}`
+            : 'خطا در برقراری ارتباط با سرور (سرویس سرور در حال ری‌استارت یا متوقف است).');
+      setUserbotStatusIsError(true);
       setUserbotStatusMsg(errDetail);
       showMessage(errDetail, 'error');
     } finally {
+      clearTimeout(timeoutId);
       setUserbotIsConnecting(false);
     }
   };
 
   const handleUserbotVerifyCode = async () => {
-    if (!userbotCodeInput) {
+    if (!userbotCodeInput.trim()) {
       showMessage('لطفاً کد تایید را وارد کنید.', 'error');
       return;
     }
     setUserbotIsConnecting(true);
+    setUserbotStatusIsError(false);
     setUserbotStatusMsg('در حال تایید کد و اتصال به تلگرام...');
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 35000);
     try {
       const res = await fetch('/api/userbot/verify-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           phoneNumber: userbotPhone.trim(),
           code: userbotCodeInput.trim(),
-          password: userbot2FaInput.trim() || undefined
+          password: userbot2FaInput.trim() || undefined,
+          phoneCodeHash: userbotPendingAuth?.phoneCodeHash,
+          tempSession: userbotPendingAuth?.tempSession,
+          apiId: userbotPendingAuth?.apiId,
+          apiHash: userbotPendingAuth?.apiHash,
         }),
       });
       const rawText = await res.text();
@@ -1126,22 +1177,32 @@ export default function App() {
       }
       if (res.ok && data.success) {
         showMessage('ربات کاربری با موفقیت فعال شد!', 'success');
+        setUserbotStatusIsError(false);
         setUserbotStatusMsg('');
         setUserbotStep('request_code');
         setUserbotCodeInput('');
         setUserbot2FaInput('');
+        setUserbotPendingAuth(null);
         fetchState(false);
       } else if (data.requiresPassword) {
-        setUserbotStatusMsg('اکانت شما دارای تایید دو مرحله‌ای است. لطفاً گذرواژه ابری خود را وارد کنید.');
+        setUserbotStatusIsError(false);
+        setUserbotStatusMsg('اکانت شما دارای تایید دو مرحله‌ای است. لطفاً گذرواژه ابری خود را وارد کرده و مجدداً دکمه تایید را بزنید.');
         showMessage('تایید دو مرحله‌ای الزامی است.', 'error');
       } else {
-        setUserbotStatusMsg(data.error || 'کد تایید نامعتبر است.');
+        setUserbotStatusIsError(true);
+        setUserbotStatusMsg(data.error || `کد تایید نامعتبر است (کد ${res.status}).`);
         showMessage(data.error || 'خطا در تایید کد', 'error');
       }
     } catch (e: any) {
-      setUserbotStatusMsg(e?.message || 'خطا در اتصال به سرور.');
-      showMessage('خطا در تایید کد تایید', 'error');
+      const isAbort = e?.name === 'AbortError';
+      const errDetail = isAbort
+        ? 'مهلت زمانی تایید کد (۳۵ ثانیه) به پایان رسید. لطفاً دوباره دکمه تایید را بزنید.'
+        : (e?.message || 'خطا در اتصال به سرور.');
+      setUserbotStatusIsError(true);
+      setUserbotStatusMsg(errDetail);
+      showMessage(errDetail, 'error');
     } finally {
+      clearTimeout(timeoutId);
       setUserbotIsConnecting(false);
     }
   };
@@ -1159,6 +1220,8 @@ export default function App() {
         setUserbotStep('request_code');
         setUserbotCodeInput('');
         setUserbot2FaInput('');
+        setUserbotPendingAuth(null);
+        setUserbotStatusIsError(false);
         setUserbotStatusMsg('');
         setConfig(prev => ({ ...prev, userbotSession: '', userbotEnabled: false }));
         showMessage('ربات کاربر با موفقیت قطع اتصال شد.', 'success');
@@ -1796,14 +1859,16 @@ export default function App() {
                           </div>
                         ) : (
                           <div className="bg-white p-4 rounded-lg border border-purple-200 space-y-4">
-                            <div className="flex items-center justify-between">
-                              <span className="text-xs font-bold text-purple-700 block">📥 تایید هویت دو مرحله‌ای تلگرام</span>
-                              {userbotSentCodeType === 'auth.SentCodeTypeEmailCode' && (
-                                <span className="bg-amber-100 text-amber-800 text-[10px] px-2.5 py-0.5 rounded-full font-bold">
-                                  ارسال شده به ایمیل
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-xs font-bold text-purple-700 block">
+                                  📥 تایید هویت تلگرام {userbotPhone ? <span className="font-mono text-gray-600" dir="ltr">({userbotPhone})</span> : null}
                                 </span>
-                              )}
-                            </div>
+                                {userbotSentCodeType === 'auth.SentCodeTypeEmailCode' && (
+                                  <span className="bg-amber-100 text-amber-800 text-[10px] px-2.5 py-0.5 rounded-full font-bold">
+                                    ارسال شده به ایمیل
+                                  </span>
+                                )}
+                              </div>
                             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                               <div>
                                 <label className="block text-xs font-bold text-gray-700 mb-1.5">
@@ -1811,8 +1876,12 @@ export default function App() {
                                 </label>
                                 <input
                                   type="text"
+                                  inputMode="numeric"
+                                  autoComplete="one-time-code"
+                                  dir="ltr"
                                   value={userbotCodeInput}
                                   onChange={e => setUserbotCodeInput(e.target.value)}
+                                  onKeyDown={e => { if (e.key === 'Enter' && !userbotIsConnecting) { e.preventDefault(); handleUserbotVerifyCode(); } }}
                                   placeholder={userbotSentCodeType === 'auth.SentCodeTypeEmailCode' ? 'کد ارسالی به ایمیل شما' : 'کد پیامک یا پیام تلگرام'}
                                   className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 text-center font-mono text-sm"
                                 />
@@ -1821,8 +1890,10 @@ export default function App() {
                                 <label className="block text-xs font-bold text-gray-700 mb-1.5">رمز عبور دو مرحله‌ای (گذرواژه ابری) <span className="text-gray-400 font-normal">(در صورت فعال بودن)</span></label>
                                 <input
                                   type="password"
+                                  dir="ltr"
                                   value={userbot2FaInput}
                                   onChange={e => setUserbot2FaInput(e.target.value)}
+                                  onKeyDown={e => { if (e.key === 'Enter' && !userbotIsConnecting) { e.preventDefault(); handleUserbotVerifyCode(); } }}
                                   placeholder="گذرواژه تایید دو مرحله‌ای"
                                   className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 text-center font-mono text-sm"
                                 />
@@ -1840,9 +1911,11 @@ export default function App() {
                                   type="button"
                                   onClick={() => {
                                     setUserbotStep('request_code');
+                                    setUserbotStatusIsError(false);
                                     setUserbotStatusMsg('');
                                     setUserbotCodeInput('');
                                     setUserbot2FaInput('');
+                                    setUserbotPendingAuth(null);
                                     setUserbotSentCodeType(null);
                                     setUserbotEmailPattern(null);
                                     setUserbotCodeLength(null);
@@ -1857,8 +1930,12 @@ export default function App() {
                         )}
 
                         {userbotStatusMsg && (
-                          <p className="text-xs font-bold text-purple-700 bg-purple-50 p-2.5 rounded-lg border border-purple-100">
-                            ℹ️ {userbotStatusMsg}
+                          <p className={`text-xs font-bold p-2.5 rounded-lg border ${
+                            userbotStatusIsError
+                              ? 'text-rose-700 bg-rose-50 border-rose-200'
+                              : 'text-purple-700 bg-purple-50 border-purple-100'
+                          }`}>
+                            {userbotStatusIsError ? '⚠️' : 'ℹ️'} {userbotStatusMsg}
                           </p>
                         )}
                       </div>

@@ -125,7 +125,10 @@ fast_update() {
     fi
     SKIP_CLIENT_BUILD=true npm run build || echo -e "${YELLOW}[OK] Using pre-compiled dist bundle from GitHub.${NC}"
 
-    systemctl restart ${SERVICE_NAME}
+    systemctl stop ${SERVICE_NAME} 2>/dev/null || true
+    pkill -f "$INSTALL_DIR/dist/server.cjs" 2>/dev/null || true
+    sleep 1
+    systemctl start ${SERVICE_NAME}
     echo -e "\n${GREEN}🚀 [SUCCESS] Updated and service restarted in Turbo mode (under 5 seconds)!${NC}\n"
 }
 
@@ -185,7 +188,10 @@ EOF
 
     systemctl daemon-reload
     systemctl enable ${SERVICE_NAME}
-    systemctl restart ${SERVICE_NAME}
+    systemctl stop ${SERVICE_NAME} 2>/dev/null || true
+    pkill -f "$INSTALL_DIR/dist/server.cjs" 2>/dev/null || true
+    sleep 1
+    systemctl start ${SERVICE_NAME}
 
     # Symlink manager shortcut command
     ln -sf "$INSTALL_DIR/install.sh" /usr/local/bin/inventory-bot
@@ -302,7 +308,10 @@ manage_menu() {
             ;;
         3)
             check_root
-            systemctl restart ${SERVICE_NAME}
+            systemctl stop ${SERVICE_NAME} 2>/dev/null || true
+            pkill -f "$INSTALL_DIR/dist/server.cjs" 2>/dev/null || true
+            sleep 1
+            systemctl start ${SERVICE_NAME}
             echo -e "${GREEN}Service restarted.${NC}"
             ;;
         4)
