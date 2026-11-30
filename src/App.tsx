@@ -1038,7 +1038,13 @@ export default function App() {
           phoneNumber: userbotPhone.trim()
         }),
       });
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: any = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        throw new Error(`پاسخ نامعتبر از سرور (کد ${res.status})`);
+      }
       if (res.ok && data.success) {
         setUserbotStep('verify_code');
         
@@ -1062,9 +1068,12 @@ export default function App() {
         setUserbotStatusMsg(data.error || 'خطا در ارسال کد تایید');
         showMessage(data.error || 'خطا در ارسال کد تایید', 'error');
       }
-    } catch (e) {
-      setUserbotStatusMsg('خطا در برقراری ارتباط با سرور.');
-      showMessage('خطا در برقراری ارتباط', 'error');
+    } catch (e: any) {
+      const errDetail = e?.message && !String(e.message).includes('Failed to fetch')
+        ? `خطا در برقراری ارتباط با سرور: ${e.message}`
+        : 'خطا در برقراری ارتباط با سرور (سرویس سرور در حال ری‌استارت یا متوقف است).';
+      setUserbotStatusMsg(errDetail);
+      showMessage(errDetail, 'error');
     } finally {
       setUserbotIsConnecting(false);
     }
@@ -1087,14 +1096,20 @@ export default function App() {
           password: userbot2FaInput.trim() || undefined
         }),
       });
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: any = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        throw new Error(`پاسخ نامعتبر از سرور (کد ${res.status})`);
+      }
       if (res.ok && data.success) {
         showMessage('ربات کاربری با موفقیت فعال شد!', 'success');
         setUserbotStatusMsg('');
         setUserbotStep('request_code');
         setUserbotCodeInput('');
         setUserbot2FaInput('');
-        fetchState();
+        fetchState(false);
       } else if (data.requiresPassword) {
         setUserbotStatusMsg('اکانت شما دارای تایید دو مرحله‌ای است. لطفاً گذرواژه ابری خود را وارد کنید.');
         showMessage('تایید دو مرحله‌ای الزامی است.', 'error');
@@ -1102,8 +1117,8 @@ export default function App() {
         setUserbotStatusMsg(data.error || 'کد تایید نامعتبر است.');
         showMessage(data.error || 'خطا در تایید کد', 'error');
       }
-    } catch (e) {
-      setUserbotStatusMsg('خطا در اتصال به سرور.');
+    } catch (e: any) {
+      setUserbotStatusMsg(e?.message || 'خطا در اتصال به سرور.');
       showMessage('خطا در تایید کد تایید', 'error');
     } finally {
       setUserbotIsConnecting(false);

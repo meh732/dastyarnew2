@@ -3550,7 +3550,7 @@ const pendingUserbots = new Map<string, {
 
 // 1. Send authentication code
 app.post("/api/userbot/send-code", async (req, res) => {
-  const { apiId, apiHash, phoneNumber } = req.body;
+  const { apiId, apiHash, phoneNumber } = req.body || {};
   if (!phoneNumber) {
     res.status(400).json({ error: "شماره تلفن الزامی است." });
     return;
@@ -3558,15 +3558,17 @@ app.post("/api/userbot/send-code", async (req, res) => {
 
   // Fallback to official Telegram Desktop credentials if not provided
   // This bypasses errors/blocks on my.telegram.org for the user
-  const finalApiId = apiId ? Number(apiId) : 2040;
-  const finalApiHash = apiHash ? String(apiHash).trim() : "b18441a1ff607e10a989891a5462e627";
+  const cleanApiIdStr = normalizePersianArabicNumbers(String(apiId || "")).trim();
+  const finalApiId = cleanApiIdStr && !isNaN(Number(cleanApiIdStr)) && Number(cleanApiIdStr) > 0 ? Number(cleanApiIdStr) : 2040;
+  const finalApiHash = apiHash && String(apiHash).trim() ? String(apiHash).trim() : "b18441a1ff607e10a989891a5462e627";
 
-  const cleanPhone = String(phoneNumber).trim();
+  const cleanPhone = normalizePersianArabicNumbers(String(phoneNumber)).replace(/[\s\-()]+/g, "").trim();
 
   try {
     const existing = pendingUserbots.get(cleanPhone);
     if (existing) {
       try { await existing.client.disconnect(); } catch (e) {}
+      pendingUserbots.delete(cleanPhone);
     }
 
     const proxyConfig = getGramJsProxyConfig(state.config.proxyUrl);
@@ -3575,12 +3577,20 @@ app.post("/api/userbot/send-code", async (req, res) => {
       finalApiId,
       finalApiHash,
       { 
-        connectionRetries: 5,
+        connectionRetries: 3,
+        timeout: 10,
+        autoReconnect: false,
         ...(proxyConfig ? { proxy: proxyConfig } : {})
       }
     );
 
-    await client.connect();
+    // Prevent client.connect() from hanging the HTTP request forever if proxy/network is unreachable
+    await Promise.race([
+      client.connect(),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("مهلت زمانی اتصال به سرور تلگرام (۱۵ ثانیه) به پایان رسید. لطفاً وضعیت اینترنت سرور یا تنظیمات پروکسی را بررسی کنید.")), 15000)
+      )
+    ]);
 
     let resolveCode: ((code: string) => void) | undefined;
     const codePromise = new Promise<string>((resolve) => {
@@ -3671,8 +3681,12 @@ app.post("/api/userbot/send-code", async (req, res) => {
       pendingSession.error = err.message || String(err);
     });
 
-    // Wait a brief moment to ensure client.sendCode has been executed inside client.signInUser
-    await new Promise((resolve) => setTimeout(resolve, 3000));
+    // Wait up to 12 seconds for auth.SentCode or an error
+    let waitedMs = 0;
+    while (!pendingSession.sentCodeType && pendingSession.status === "pending_code" && waitedMs < 12000) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      waitedMs += 250;
+    }
 
     if (pendingSession.status === "error") {
       const friendlyError = translateTelegramError(pendingSession.error || "خطا در تنظیم و ارسال کد تایید با سرور تلگرام.");
@@ -3698,13 +3712,14 @@ app.post("/api/userbot/send-code", async (req, res) => {
 
 // 2. Verify authentication code
 app.post("/api/userbot/verify-code", async (req, res) => {
-  const { phoneNumber, code, password } = req.body;
+  const { phoneNumber, code, password } = req.body || {};
   if (!phoneNumber || !code) {
     res.status(400).json({ error: "شماره تلفن و کد تایید الزامی هستند." });
     return;
   }
 
-  const cleanPhone = String(phoneNumber).trim();
+  const cleanPhone = normalizePersianArabicNumbers(String(phoneNumber)).replace(/[\s\-()]+/g, "").trim();
+  const cleanCode = normalizePersianArabicNumbers(String(code)).replace(/[\s\-]+/g, "").trim();
   const sessionData = pendingUserbots.get(cleanPhone);
 
   if (!sessionData) {
@@ -3715,12 +3730,12 @@ app.post("/api/userbot/verify-code", async (req, res) => {
   try {
     // 1. Resolve code promise to unblock client.signInUser
     if (sessionData.resolveCode) {
-      sessionData.resolveCode(String(code).trim());
+      sessionData.resolveCode(cleanCode);
     }
 
     // 2. Wait for status to change from "pending_code" (e.g. to "pending_password", "success", or "error")
     let checks = 0;
-    while (sessionData.status === "pending_code" && checks < 40) {
+    while (sessionData.status === "pending_code" && checks < 50) {
       await new Promise((resolve) => setTimeout(resolve, 250));
       checks++;
     }
@@ -3737,7 +3752,7 @@ app.post("/api/userbot/verify-code", async (req, res) => {
       sessionData.resolvePassword(String(password).trim());
       // Wait for status to change from pending_password to success or error
       let passChecks = 0;
-      while (sessionData.status === "pending_password" && passChecks < 40) {
+      while (sessionData.status === "pending_password" && passChecks < 50) {
         await new Promise((resolve) => setTimeout(resolve, 250));
         passChecks++;
       }
