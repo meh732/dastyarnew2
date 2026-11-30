@@ -191,11 +191,18 @@ export default function App() {
     setIsLoadingDialogs(true);
     try {
       const res = await fetch('/api/userbot/dialogs');
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success && data.groups) {
-          setDialogGroups(data.groups);
-        }
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401 || data?.sessionExpired) {
+        setDialogGroups([]);
+        hasLoadedDialogsRef.current = false;
+        setUserbotStep('request_code');
+        setUserbotStatusMsg(data?.error || 'نشست قبلی تلگرام منقضی یا خارج شده است. لطفاً مجدداً شماره خود را وارد کنید.');
+        showMessage(data?.error || 'نشست قبلی تلگرام منقضی شده است. لطفاً مجدداً وارد شوید.', 'error');
+        await fetchState(false);
+        return;
+      }
+      if (res.ok && data.success && data.groups) {
+        setDialogGroups(data.groups);
       }
     } catch (err) {
       console.error("Failed to load userbot dialogs:", err);
@@ -375,11 +382,16 @@ export default function App() {
         });
       } else {
         // In background polling, only sync live server fields (userRules & userbot session status) without wiping unsaved form inputs
+        const serverSession = data.config?.userbotSession || '';
         setConfig(prev => ({
           ...prev,
           userRules: data.config?.userRules || [],
-          userbotSession: data.config?.userbotSession || prev.userbotSession,
+          userbotSession: serverSession,
+          userbotEnabled: serverSession ? prev.userbotEnabled : (data.config?.userbotEnabled !== false),
         }));
+        if (!serverSession) {
+          hasLoadedDialogsRef.current = false;
+        }
       }
 
       if (data.config?.userbotSession && !hasLoadedDialogsRef.current) {
@@ -832,7 +844,15 @@ export default function App() {
           safeSetLocalStorage('bot_config_backup', JSON.stringify({ ...config, ...backupPreview.config }));
         }
 
-        showMessage('🎉 بازگردانی اطلاعات پشتیبان با موفقیت کامل انجام شد!', 'success');
+        hasLoadedDialogsRef.current = false;
+        setDialogGroups([]);
+        if (data.userbotSessionCleared) {
+          setUserbotStep('request_code');
+          setUserbotStatusMsg('نشست قبلی ربات کاربر در تلگرام منقضی شده بود و به صورت خودکار پاک شد. لطفاً مجدداً شماره تلفن خود را وارد کرده و کد تایید بگیرید.');
+          showMessage('پشتیبان بازیابی شد! نشست منقضی‌شده قبلی سلف‌بات پاک شد تا بتوانید دوباره وارد شوید.', 'success');
+        } else {
+          showMessage('🎉 بازگردانی اطلاعات پشتیبان با موفقیت کامل انجام شد!', 'success');
+        }
         setBackupPreview(null);
         setJsonFileName('');
         await fetchState(false);
@@ -1133,8 +1153,15 @@ export default function App() {
       const res = await fetch('/api/userbot/logout', { method: 'POST' });
       const data = await res.json();
       if (res.ok && data.success) {
+        hasLoadedDialogsRef.current = false;
+        setDialogGroups([]);
+        setUserbotStep('request_code');
+        setUserbotCodeInput('');
+        setUserbot2FaInput('');
+        setUserbotStatusMsg('');
+        setConfig(prev => ({ ...prev, userbotSession: '', userbotEnabled: false }));
         showMessage('ربات کاربر با موفقیت قطع اتصال شد.', 'success');
-        fetchState();
+        fetchState(false);
       } else {
         showMessage('خطا در قطع اتصال', 'error');
       }

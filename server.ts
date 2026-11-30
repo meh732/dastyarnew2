@@ -6,7 +6,7 @@ import path from "path";
 import fs from "fs";
 import { Telegraf, Markup } from "telegraf";
 import * as XLSX from "xlsx";
-import { TelegramClient } from "telegram";
+import { Api, TelegramClient, password as telegramPassword } from "telegram";
 import { StringSession } from "telegram/sessions";
 import { NewMessage } from "telegram/events";
 import { HttpsProxyAgent } from "https-proxy-agent";
@@ -934,6 +934,32 @@ const userbotChatCache = new Map<string, { chat: any; cachedAt: number }>();
 const userbotSenderCache = new Map<string, { sender: any; cachedAt: number }>();
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
+function isUserbotAuthRevokedError(err: any): boolean {
+  const combined = `${err?.errorMessage || ""} ${err?.message || ""} ${String(err || "")}`.toUpperCase();
+  return (
+    combined.includes("AUTH_KEY_UNREGISTERED") ||
+    combined.includes("AUTH_KEY_INVALID") ||
+    combined.includes("AUTH_KEY_DUPLICATED") ||
+    combined.includes("SESSION_REVOKED") ||
+    combined.includes("SESSION_EXPIRED") ||
+    combined.includes("USER_DEACTIVATED") ||
+    combined.includes("UNAUTHORIZED")
+  );
+}
+
+async function invalidateDeadUserbotSession(reason: string) {
+  console.warn(`⚠️ Userbot session is invalid/logged out (${reason}). Clearing session so re-login is available.`);
+  await stopUserbot();
+  userbotChatCache.clear();
+  userbotSenderCache.clear();
+  cachedDialogsResult = null;
+  if (state.config) {
+    state.config.userbotSession = undefined;
+    state.config.userbotEnabled = false;
+  }
+  saveState();
+}
+
 async function stopUserbot() {
   if (userbotClient) {
     const clientToStop = userbotClient;
@@ -974,7 +1000,38 @@ async function startUserbot(): Promise<boolean> {
         }
       );
 
-      await client.connect();
+      await Promise.race([
+        client.connect(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Userbot connect timeout")), 15000))
+      ]);
+
+      if (!client.connected) {
+        console.warn("⚠️ Userbot failed to connect to Telegram servers.");
+        try { await client.disconnect(); } catch {}
+        return false;
+      }
+
+      // Verify that the saved session (e.g. from backup or previous run) is still authorized by Telegram
+      let me: any = null;
+      try {
+        me = await client.getMe();
+      } catch (authErr: any) {
+        if (isUserbotAuthRevokedError(authErr)) {
+          try { await client.disconnect(); } catch {}
+          await invalidateDeadUserbotSession(authErr?.errorMessage || authErr?.message || "AUTH_REVOKED");
+          return false;
+        }
+        console.warn("Userbot getMe check failed transiently:", authErr);
+      }
+      if (!me) {
+        const isAuth = await client.isUserAuthorized().catch(() => null);
+        if (isAuth === false) {
+          try { await client.disconnect(); } catch {}
+          await invalidateDeadUserbotSession("NOT_AUTHORIZED");
+          return false;
+        }
+      }
+
       userbotClient = client;
 
       client.addEventHandler(async (event: any) => {
@@ -2607,12 +2664,22 @@ async function startBot(): Promise<boolean> {
               }
             }
 
+            // Re-validate any userbot session after backup restore so dead sessions auto-clear
+            let userbotClearedNote = "";
+            if (state.config?.userbotSession && state.config.userbotEnabled !== false) {
+              const hadSession = !!state.config.userbotSession;
+              const okUserbot = await startUserbot().catch(() => false);
+              if (hadSession && !okUserbot && !state.config.userbotSession) {
+                userbotClearedNote = "\n\n⚠️ نشست قبلی سلف‌بات در تلگرام منقضی یا خارج شده بود و به صورت خودکار پاک شد تا بتوانید از پنل وب مجدداً وارد شوید.";
+              }
+            }
+
             let successReport = `🎉 *پشتیبان با موفقیت بازگردانی (Restore) شد!*\n\n`;
             successReport += `📅 *تاریخ فایل نسخه پشتیبان:* \`\u200E${result.summary.backupTimestamp}\`\n`;
             successReport += `📦 *تعداد اقلام انبار بازیابی‌شده:* *${result.summary.inventoryCount} کالا*\n`;
             successReport += `👥 *تعداد قوانین اشخاص بازیابی‌شده:* *${result.summary.userRulesCount} شخص*\n`;
             successReport += `📋 *سوابق مشتریان بازیابی‌شده:* *${result.summary.customersCount} مورد*\n\n`;
-            successReport += `✅ تمام تنظیمات، قوانین اشخاص و کالاهای انبار با موفقیت روی ربات و سرور اعمال گردید.`;
+            successReport += `✅ تمام تنظیمات، قوانین اشخاص و کالاهای انبار با موفقیت روی ربات و سرور اعمال گردید.${userbotClearedNote}`;
 
             return ctx.reply(successReport, {
               parse_mode: 'Markdown',
@@ -3325,10 +3392,17 @@ async function checkAndRecoverBot() {
         console.log("🔄 Background Supervisor: Userbot is disconnected. Attempting safe .connect()...");
         try {
           await userbotClient.connect();
+          if (userbotClient.connected) {
+            await userbotClient.getMe();
+          }
           console.log("🔄 Background Supervisor: Safe .connect() succeeded!");
-        } catch (connErr) {
-          console.error("🔄 Background Supervisor: Safe .connect() failed. Attempting full startUserbot...", connErr);
-          await startUserbot();
+        } catch (connErr: any) {
+          if (isUserbotAuthRevokedError(connErr)) {
+            await invalidateDeadUserbotSession(connErr?.errorMessage || connErr?.message || "SESSION_REVOKED");
+          } else {
+            console.error("🔄 Background Supervisor: Safe .connect() failed. Attempting full startUserbot...", connErr);
+            await startUserbot();
+          }
         }
       }
     }
@@ -3375,6 +3449,7 @@ app.get("/api/state", (req, res) => {
     customers: state.customers || [],
     groups: state.groups || [],
     isRunning: state.isRunning,
+    userbotConnected: !!(userbotClient && userbotClient.connected),
   });
 });
 
@@ -3502,53 +3577,73 @@ app.post("/api/proxy/test", async (req, res) => {
 });
 
 function translateTelegramError(errorStr: string): string {
-  const upperError = String(errorStr).toUpperCase();
-  
+  const raw = String(errorStr || "").trim();
+  const upperError = raw.toUpperCase();
+
   if (upperError.includes("AUTH_USER_CANCEL") || upperError.includes("USER_CANCEL")) {
-    return "ورود تایید نشد. درخواست ورود در تلگرام توسط شما یا یک دستگاه دیگر لغو (Cancel) شد. لطفا چند لحظه دیگر مجدداً دکمه ارسال کد را لمس نموده و این‌بار درخواست ورود را تایید کنید.";
+    return "ورود تایید نشد. درخواست ورود در تلگرام لغو شد. لطفاً مجدداً دکمه ارسال کد را بزنید.";
   }
   if (upperError.includes("PHONE_CODE_EXPIRED")) {
-    return "کد تایید تلگرام منقضی شده است. لطفا مجددا درخواست کد جدید بدهید.";
+    return "کد تایید تلگرام منقضی شده است. لطفاً دکمه «بازگشت» را بزنید و دوباره کد جدید درخواست کنید.";
   }
-  if (upperError.includes("PHONE_CODE_INVALID") || upperError.includes("CODE_INVALID")) {
-    return "کد تایید تلگرام وارد شده صحیح نمی باشد. لطفا دوباره بررسی نمایید.";
+  if (upperError.includes("PHONE_CODE_INVALID") || upperError.includes("CODE_INVALID") || upperError.includes("PHONE_CODE_EMPTY")) {
+    return "کد تایید تلگرام وارد شده صحیح نیست. لطفاً کد ۵ رقمی را با دقت دوباره وارد کنید.";
   }
   if (upperError.includes("PASSWORD_HASH_INVALID") || upperError.includes("PASSWORD_INVALID")) {
-    return "رمز عبور دو مرحله‌ای (2FA) نادرست است.";
+    return "رمز عبور دو مرحله‌ای (گذرواژه ابری) نادرست است. لطفاً دوباره وارد کنید.";
   }
-  if (upperError.includes("FLOOD_WAIT")) {
-    return "محدودیت زمانی موقت تلگرام (Flood Wait). تعداد دفعات تلاش شما بیش از حد مجاز بوده است. لطفا چند دقیقه صبر کرده و سپس اقدام به ورود کنید.";
+  if (upperError.includes("FLOOD_WAIT") || upperError.includes("A WAIT OF") || /\bFLOOD\b/.test(upperError)) {
+    const secMatch = raw.match(/(\d+)\s*seconds/i) || raw.match(/FLOOD_WAIT_(\d+)/i);
+    const secNote = secMatch ? ` (حدود ${secMatch[1]} ثانیه)` : "";
+    return `محدودیت زمانی موقت تلگرام${secNote}. تعداد دفعات تلاش بیش از حد مجاز بوده است. لطفاً کمی صبر کرده و دوباره تلاش کنید.`;
+  }
+  if (upperError.includes("PHONE_NUMBER_BANNED")) {
+    return "این شماره تلفن توسط تلگرام مسدود (Ban) شده است.";
   }
   if (upperError.includes("PHONE_NUMBER_INVALID")) {
-    return "شماره تلفن وارد شده صحیح نیست یا در سیستم تلگرام به عنوان حساب فعال شناخته نشده است.";
+    return "شماره تلفن وارد شده صحیح نیست یا فرمت آن اشتباه است (مثال صحیح: +989195727274).";
   }
   if (upperError.includes("SESSION_PASSWORD_NEEDED")) {
-    return "رمز دو مرحله‌ای برای این حساب تلگرام فعال است. لطفا آن را وارد کنید.";
+    return "رمز دو مرحله‌ای (گذرواژه ابری) برای این حساب تلگرام فعال است. لطفاً آن را وارد کنید.";
+  }
+  if (upperError.includes("API_ID_PUBLISHED_FLOOD")) {
+    return "شناسه پیش‌فرض اتصال سریع موقتاً با محدودیت تلگرام مواجه شده است. لطفاً گزینه «وارد کردن دستی api_id و api_hash» را انتخاب کرده و اطلاعات my.telegram.org خود را وارد کنید.";
+  }
+  if (upperError.includes("SEND_CODE_UNAVAILABLE")) {
+    return "تلگرام امکان ارسال کد از این روش را موقتاً محدود کرده است. لطفاً با روش دستی (api_id شخصی) یا چند دقیقه بعد تلاش کنید.";
   }
   if (upperError.includes("API_ID_INVALID") || upperError.includes("API_HASH_INVALID") || upperError.includes("API_ID_PUBLISHED_LIMIT")) {
-    return "مشخصات API ID или API Hash اشتباه است یا به حد لیمیت رسیده است. از بای‌پس پیش‌فرض یا اطلاعات معتبر استفاده کنید.";
+    return "مشخصات API ID یا API Hash اشتباه است یا به حد لیمیت رسیده است. لطفاً اطلاعات معتبر وارد کنید.";
   }
-  
-  return errorStr || "خطای نامشخص در احراز هویت تلگرام.";
+  if (upperError.includes("CANNOT SEND REQUESTS WHILE DISCONNECTED") || upperError.includes("ECONNREFUSED") || upperError.includes("ETIMEDOUT") || upperError.includes("TIMEOUT")) {
+    return "اتصال به سرورهای تلگرام برقرار نشد. در صورت استفاده از پروکسی آدرس پروکسی را بررسی کنید، یا بدون پروکسی امتحان نمایید.";
+  }
+
+  return raw || "خطای نامشخص در احراز هویت تلگرام.";
+}
+
+function normalizePhoneNumber(phone: string): string {
+  let clean = normalizePersianArabicNumbers(String(phone || "")).replace(/[\s\-()]+/g, "").trim();
+  if (/^09\d{9}$/.test(clean)) {
+    clean = "+98" + clean.slice(1);
+  } else if (/^98\d{10}$/.test(clean)) {
+    clean = "+" + clean;
+  }
+  return clean;
 }
 
 const pendingUserbots = new Map<string, {
-  client: any;
+  client: TelegramClient;
   apiId: number;
   apiHash: string;
-  codePromise: Promise<string>;
-  resolveCode?: (code: string) => void;
-  passwordPromise: Promise<string>;
-  resolvePassword?: (pass: string) => void;
-  status: "pending_code" | "pending_password" | "success" | "error";
-  error?: string;
-  requiresPassword?: boolean;
+  phoneCodeHash: string;
+  awaitingPassword: boolean;
   sentCodeType?: string;
   emailPattern?: string;
   codeLength?: number;
 }>();
 
-// 1. Send authentication code
+// 1. Send authentication code (direct MTProto Api.auth.SendCode — no hanging callbacks)
 app.post("/api/userbot/send-code", async (req, res) => {
   const { apiId, apiHash, phoneNumber } = req.body || {};
   if (!phoneNumber) {
@@ -3556,13 +3651,12 @@ app.post("/api/userbot/send-code", async (req, res) => {
     return;
   }
 
-  // Fallback to official Telegram Desktop credentials if not provided
-  // This bypasses errors/blocks on my.telegram.org for the user
   const cleanApiIdStr = normalizePersianArabicNumbers(String(apiId || "")).trim();
   const finalApiId = cleanApiIdStr && !isNaN(Number(cleanApiIdStr)) && Number(cleanApiIdStr) > 0 ? Number(cleanApiIdStr) : 2040;
   const finalApiHash = apiHash && String(apiHash).trim() ? String(apiHash).trim() : "b18441a1ff607e10a989891a5462e627";
 
-  const cleanPhone = normalizePersianArabicNumbers(String(phoneNumber)).replace(/[\s\-()]+/g, "").trim();
+  const cleanPhone = normalizePhoneNumber(String(phoneNumber));
+  let client: TelegramClient | null = null;
 
   try {
     const existing = pendingUserbots.get(cleanPhone);
@@ -3572,11 +3666,11 @@ app.post("/api/userbot/send-code", async (req, res) => {
     }
 
     const proxyConfig = getGramJsProxyConfig(state.config.proxyUrl);
-    const client = new TelegramClient(
+    client = new TelegramClient(
       new StringSession(""),
       finalApiId,
       finalApiHash,
-      { 
+      {
         connectionRetries: 3,
         timeout: 10,
         autoReconnect: false,
@@ -3584,7 +3678,6 @@ app.post("/api/userbot/send-code", async (req, res) => {
       }
     );
 
-    // Prevent client.connect() from hanging the HTTP request forever if proxy/network is unreachable
     await Promise.race([
       client.connect(),
       new Promise((_, reject) =>
@@ -3592,184 +3685,148 @@ app.post("/api/userbot/send-code", async (req, res) => {
       )
     ]);
 
-    let resolveCode: ((code: string) => void) | undefined;
-    const codePromise = new Promise<string>((resolve) => {
-      resolveCode = resolve;
-    });
+    if (!client.connected) {
+      throw new Error("امکان اتصال به سرور تلگرام برقرار نشد. در صورت استفاده از پروکسی، آدرس پروکسی را بررسی کنید یا اتصال مستقیم را امتحان کنید.");
+    }
 
-    let resolvePassword: ((pass: string) => void) | undefined;
-    const passwordPromise = new Promise<string>((resolve) => {
-      resolvePassword = resolve;
-    });
+    let sendResult: any;
+    try {
+      sendResult = await client.invoke(
+        new Api.auth.SendCode({
+          phoneNumber: cleanPhone,
+          apiId: finalApiId,
+          apiHash: finalApiHash,
+          settings: new Api.CodeSettings({}),
+        })
+      );
+    } catch (sendErr: any) {
+      const errCode = String(sendErr?.errorMessage || sendErr?.message || "");
+      if (errCode.includes("AUTH_RESTART")) {
+        sendResult = await client.invoke(
+          new Api.auth.SendCode({
+            phoneNumber: cleanPhone,
+            apiId: finalApiId,
+            apiHash: finalApiHash,
+            settings: new Api.CodeSettings({}),
+          })
+        );
+      } else {
+        throw sendErr;
+      }
+    }
 
-    const pendingSession: {
-      client: any;
-      apiId: number;
-      apiHash: string;
-      codePromise: Promise<string>;
-      resolveCode?: (code: string) => void;
-      passwordPromise: Promise<string>;
-      resolvePassword?: (pass: string) => void;
-      status: "pending_code" | "pending_password" | "success" | "error";
-      error?: string;
-      requiresPassword?: boolean;
-      sentCodeType?: string;
-      emailPattern?: string;
-      codeLength?: number;
-    } = {
+    if (sendResult instanceof Api.auth.SentCodeSuccess) {
+      const sessionString = (client.session as any).save() as string;
+      state.config.userbotApiId = String(finalApiId);
+      state.config.userbotApiHash = finalApiHash;
+      state.config.userbotSession = sessionString;
+      state.config.userbotEnabled = true;
+      saveState();
+      try { await client.disconnect(); } catch {}
+      await startUserbot().catch(console.error);
+      res.json({ success: true, alreadyAuthorized: true, message: "ربات کاربر با موفقیت متصل و فعال شد!" });
+      return;
+    }
+
+    if (!sendResult || !sendResult.phoneCodeHash) {
+      throw new Error("پاسخ معتبری از تلگرام برای ارسال کد دریافت نشد.");
+    }
+
+    const sentCodeType = sendResult.type?.className;
+    const emailPattern = sendResult.type?.emailPattern;
+    const codeLength = sendResult.type?.length;
+
+    pendingUserbots.set(cleanPhone, {
       client,
       apiId: finalApiId,
       apiHash: finalApiHash,
-      codePromise,
-      resolveCode,
-      passwordPromise,
-      resolvePassword,
-      status: "pending_code",
-      requiresPassword: false,
-      error: undefined,
-      sentCodeType: undefined,
-      emailPattern: undefined,
-      codeLength: undefined
-    };
-
-    // Capture the type of verification code (SMS, App, or Email)
-    const originalInvoke = client.invoke.bind(client);
-    client.invoke = async (request: any, ...args: any[]) => {
-      const result = await originalInvoke(request, ...args);
-      if (result && result.className === "auth.SentCode") {
-        console.log("Captured Telegram SentCode Response:", JSON.stringify({
-          className: result.className,
-          type: result.type?.className,
-          emailPattern: result.type?.emailPattern,
-          length: result.type?.length
-        }));
-        pendingSession.sentCodeType = result.type?.className;
-        pendingSession.emailPattern = result.type?.emailPattern;
-        pendingSession.codeLength = result.type?.length;
-      }
-      return result;
-    };
-
-    pendingUserbots.set(cleanPhone, pendingSession);
-
-    // Call high-level signInUser, which triggers sendCode and then waits on our callbacks
-    client.signInUser(
-      { apiId: finalApiId, apiHash: finalApiHash },
-      {
-        phoneNumber: cleanPhone,
-        phoneCode: async () => {
-          return await codePromise;
-        },
-        password: async () => {
-          pendingSession.requiresPassword = true;
-          pendingSession.status = "pending_password";
-          return await passwordPromise;
-        },
-        onError: async (err: Error) => {
-          console.error("Userbot authenticating error callback:", err);
-          pendingSession.status = "error";
-          pendingSession.error = err.message;
-          return true; // Stop authorization
-        }
-      }
-    ).then((user) => {
-      console.log("signInUser success");
-      pendingSession.status = "success";
-    }).catch((err: any) => {
-      console.error("signInUser background catch:", err);
-      pendingSession.status = "error";
-      pendingSession.error = err.message || String(err);
+      phoneCodeHash: sendResult.phoneCodeHash,
+      awaitingPassword: false,
+      sentCodeType,
+      emailPattern,
+      codeLength,
     });
-
-    // Wait up to 12 seconds for auth.SentCode or an error
-    let waitedMs = 0;
-    while (!pendingSession.sentCodeType && pendingSession.status === "pending_code" && waitedMs < 12000) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      waitedMs += 250;
-    }
-
-    if (pendingSession.status === "error") {
-      const friendlyError = translateTelegramError(pendingSession.error || "خطا در تنظیم و ارسال کد تایید با سرور تلگرام.");
-      res.status(400).json({ error: friendlyError });
-      try { await client.disconnect(); } catch (e) {}
-      pendingUserbots.delete(cleanPhone);
-      return;
-    }
 
     res.json({
       success: true,
       message: "کد تایید با موفقیت ارسال شد.",
-      sentCodeType: pendingSession.sentCodeType,
-      emailPattern: pendingSession.emailPattern,
-      codeLength: pendingSession.codeLength
+      sentCodeType,
+      emailPattern,
+      codeLength,
     });
   } catch (err: any) {
-    console.error("Failed to setup userbot code send", err);
-    const friendlyError = translateTelegramError(err.message || String(err));
-    res.status(500).json({ error: friendlyError });
+    console.error("Failed to setup userbot code send:", err);
+    if (client) {
+      try { await client.disconnect(); } catch (e) {}
+    }
+    pendingUserbots.delete(cleanPhone);
+    const errText = `${err?.errorMessage || ""} ${err?.message || ""} ${String(err || "")}`.trim();
+    const friendlyError = translateTelegramError(errText);
+    res.status(400).json({ error: friendlyError });
   }
 });
 
-// 2. Verify authentication code
+// 2. Verify authentication code (and optional 2FA password)
 app.post("/api/userbot/verify-code", async (req, res) => {
   const { phoneNumber, code, password } = req.body || {};
-  if (!phoneNumber || !code) {
+  const cleanPhone = normalizePhoneNumber(String(phoneNumber || ""));
+  const cleanCode = normalizePersianArabicNumbers(String(code || "")).replace(/[\s\-]+/g, "").trim();
+  const cleanPassword = String(password || "").trim();
+
+  const sessionData = pendingUserbots.get(cleanPhone);
+  if (!sessionData) {
+    res.status(400).json({ error: "جلسه منقضی شده یا یافت نشد. لطفاً دکمه بازگشت را زده و کد تایید را مجدداً درخواست کنید." });
+    return;
+  }
+
+  if (!cleanPhone || (!cleanCode && !sessionData.awaitingPassword)) {
     res.status(400).json({ error: "شماره تلفن و کد تایید الزامی هستند." });
     return;
   }
 
-  const cleanPhone = normalizePersianArabicNumbers(String(phoneNumber)).replace(/[\s\-()]+/g, "").trim();
-  const cleanCode = normalizePersianArabicNumbers(String(code)).replace(/[\s\-]+/g, "").trim();
-  const sessionData = pendingUserbots.get(cleanPhone);
-
-  if (!sessionData) {
-    res.status(400).json({ error: "جلسه منقضی شده یا یافت نشد. لطفا کد تایید را مجدداً درخواست کنید." });
-    return;
-  }
-
   try {
-    // 1. Resolve code promise to unblock client.signInUser
-    if (sessionData.resolveCode) {
-      sessionData.resolveCode(cleanCode);
+    const { client } = sessionData;
+    if (!client.connected) {
+      await client.connect();
     }
 
-    // 2. Wait for status to change from "pending_code" (e.g. to "pending_password", "success", or "error")
-    let checks = 0;
-    while (sessionData.status === "pending_code" && checks < 50) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      checks++;
-    }
-
-    // 3. See if we require password (2FA) and password was not provided yet
-    if (sessionData.status === "pending_password" && !password) {
-      sessionData.requiresPassword = true;
-      res.json({ success: false, requiresPassword: true, message: "رمز عبور دو مرحله‌ای (2FA) الزامی است." });
-      return;
-    }
-
-    // 4. If password provided, resolve passwordPromise
-    if (sessionData.status === "pending_password" && password && sessionData.resolvePassword) {
-      sessionData.resolvePassword(String(password).trim());
-      // Wait for status to change from pending_password to success or error
-      let passChecks = 0;
-      while (sessionData.status === "pending_password" && passChecks < 50) {
-        await new Promise((resolve) => setTimeout(resolve, 250));
-        passChecks++;
+    if (!sessionData.awaitingPassword) {
+      try {
+        const signInResult = await client.invoke(
+          new Api.auth.SignIn({
+            phoneNumber: cleanPhone,
+            phoneCodeHash: sessionData.phoneCodeHash,
+            phoneCode: cleanCode,
+          })
+        );
+        if (signInResult instanceof Api.auth.AuthorizationSignUpRequired) {
+          throw new Error("این شماره تلفن هنوز در تلگرام ثبت‌نام نشده است.");
+        }
+      } catch (signErr: any) {
+        const errText = `${signErr?.errorMessage || ""} ${signErr?.message || ""}`.toUpperCase();
+        if (errText.includes("SESSION_PASSWORD_NEEDED")) {
+          sessionData.awaitingPassword = true;
+          if (!cleanPassword) {
+            res.json({ success: false, requiresPassword: true, message: "رمز عبور دو مرحله‌ای (2FA) الزامی است." });
+            return;
+          }
+        } else {
+          throw signErr;
+        }
       }
     }
 
-    // 5. If we faced an error
-    if (sessionData.status === "error") {
-      throw new Error(sessionData.error || "خطای تایید هویت در سمت تلگرام.");
+    if (sessionData.awaitingPassword) {
+      if (!cleanPassword) {
+        res.json({ success: false, requiresPassword: true, message: "رمز عبور دو مرحله‌ای (2FA) الزامی است." });
+        return;
+      }
+      const passwordSrpResult = await client.invoke(new Api.account.GetPassword());
+      const passwordSrpCheck = await telegramPassword.computeCheck(passwordSrpResult, cleanPassword);
+      await client.invoke(new Api.auth.CheckPassword({ password: passwordSrpCheck }));
     }
 
-    if (sessionData.status !== "success") {
-      throw new Error("پاسخی از سرور تلگرام دریافت نشد یا تایید هویت هنوز کامل نشده است. لطفاً دوباره تلاش کنید.");
-    }
-
-    const { client } = sessionData;
     const sessionString = (client.session as any).save() as string;
-
     state.config.userbotApiId = String(sessionData.apiId);
     state.config.userbotApiHash = sessionData.apiHash;
     state.config.userbotSession = sessionString;
@@ -3777,20 +3834,33 @@ app.post("/api/userbot/verify-code", async (req, res) => {
 
     saveState();
     pendingUserbots.delete(cleanPhone);
+    try { await client.disconnect(); } catch {}
 
     await startUserbot().catch(console.error);
-
     res.json({ success: true, message: "ربات کاربر با موفقیت متصل و فعال شد!" });
   } catch (err: any) {
-    console.error("Failed to verify userbot code", err);
-    try {
-      if (sessionData && sessionData.client) {
-        await sessionData.client.disconnect();
-      }
-    } catch (e) {}
-    pendingUserbots.delete(cleanPhone);
-    const friendlyError = translateTelegramError(err.message || String(err));
-    res.status(500).json({ error: friendlyError });
+    console.error("Failed to verify userbot code:", err);
+    const errText = `${err?.errorMessage || ""} ${err?.message || ""} ${String(err || "")}`.trim();
+    const upperErr = errText.toUpperCase();
+    const friendlyError = translateTelegramError(errText);
+
+    // Keep pending session alive on simple typos (wrong code or wrong 2FA password) so user doesn't have to re-request code
+    const isRetryableInputError =
+      upperErr.includes("PHONE_CODE_INVALID") ||
+      upperErr.includes("CODE_INVALID") ||
+      upperErr.includes("PASSWORD_HASH_INVALID") ||
+      upperErr.includes("PASSWORD_INVALID");
+
+    if (!isRetryableInputError) {
+      try {
+        if (sessionData?.client) {
+          await sessionData.client.disconnect();
+        }
+      } catch (e) {}
+      pendingUserbots.delete(cleanPhone);
+    }
+
+    res.status(400).json({ error: friendlyError, requiresPassword: sessionData?.awaitingPassword || false });
   }
 });
 
@@ -3825,9 +3895,15 @@ app.get("/api/userbot/dialogs", async (req, res) => {
   if (!userbotClient) {
     if (state.config.userbotSession && state.config.userbotApiId && state.config.userbotApiHash) {
       console.log("Userbot client is null but session exists. Attempting to start userbot...");
-      try {
-        await startUserbot();
-      } catch (e) {
+      const started = await startUserbot().catch(() => false);
+      if (!started) {
+        if (!state.config.userbotSession) {
+          res.status(401).json({
+            sessionExpired: true,
+            error: "نشست قبلی ربات کاربر در تلگرام منقضی یا خارج شده است. لطفاً مجدداً شماره تلفن خود را وارد کرده و تایید کنید."
+          });
+          return;
+        }
         res.status(400).json({ error: "ربات کاربر متصل نیست و تلاش برای راه‌اندازی خودکار با خطا مواجه شد." });
         return;
       }
@@ -3885,6 +3961,13 @@ app.get("/api/userbot/dialogs", async (req, res) => {
     res.json({ success: true, groups });
   } catch (err: any) {
     console.error("Failed to fetch userbot dialogs", err);
+    if (isUserbotAuthRevokedError(err)) {
+      await invalidateDeadUserbotSession(err?.errorMessage || err?.message || "DIALOGS_AUTH_REVOKED");
+      return res.status(401).json({
+        sessionExpired: true,
+        error: "نشست قبلی ربات کاربر در تلگرام منقضی یا خارج شده است. لطفاً مجدداً شماره تلفن خود را وارد کرده و تایید کنید."
+      });
+    }
     res.status(500).json({ error: err.message || "خطا در دریافت لیست گروه‌ها از تلگرام." });
   }
 });
@@ -3982,15 +4065,20 @@ app.post("/api/backup/restore-json", async (req, res) => {
         await startBot().catch(console.error);
       }
     }
+    let userbotSessionCleared = false;
     if (state.config?.userbotSession) {
       if (state.config.userbotEnabled === false) {
         await stopUserbot().catch(console.error);
       } else if (userbotChanged || !userbotClient || !userbotClient.connected) {
+        const hadSession = !!state.config.userbotSession;
         await startUserbot().catch(console.error);
+        if (hadSession && !state.config.userbotSession) {
+          userbotSessionCleared = true;
+        }
       }
     }
 
-    return res.json({ success: true, summary: result.summary });
+    return res.json({ success: true, summary: result.summary, userbotSessionCleared });
   } catch (err: any) {
     console.error("Failed to restore JSON backup from web:", err);
     return res.status(500).json({ success: false, error: "خطا در بازگردانی فایل پشتیبان: " + (err?.message || String(err)) });
