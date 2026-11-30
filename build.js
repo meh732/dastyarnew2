@@ -29,14 +29,13 @@ if (isCpanel || !hasVite) {
 
 try {
   const args = process.argv.slice(2);
-  const clientExists = fs.existsSync(path.join(process.cwd(), 'dist', 'index.html'));
-  const forceClient = args.includes('--client') || args.includes('--all') || process.env.BUILD_CLIENT === 'true' || !clientExists;
+  const skipClient = args.includes('--server-only') || process.env.SKIP_CLIENT_BUILD === 'true';
 
-  if (forceClient) {
+  if (!skipClient) {
     console.log('⚡ Building Client UI with Vite...');
     execSync('npx vite build', { stdio: 'inherit' });
   } else {
-    console.log('⚡ Client UI already pre-compiled (skipping slow Vite build).');
+    console.log('⚡ Skipping Client UI build (--server-only).');
   }
 
   console.log('⚡ Bundling Server with esbuild (instant 0.2s)...');

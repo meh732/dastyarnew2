@@ -4147,14 +4147,25 @@ app.post("/api/system/git-update", (req, res) => {
       addLog(`نکته بیلد: ${buildErr.message}`);
     }
 
-    addLog("🎉 فرآیند بروزرسانی کامل شد. تنظیمات اعمال گردیدند.");
+    addLog("🎉 فرآیند بروزرسانی کامل شد. سرویس در حال راه‌اندازی مجدد با نسخه جدید است...");
 
     res.json({
       success: true,
-      message: "بروزرسانی از گیت‌هاب با موفقیت انجام شد!",
+      message: "بروزرسانی از گیت‌هاب با موفقیت انجام شد! سرویس در حال راه‌اندازی مجدد است...",
       logs,
       updatedAt: new Date().toISOString()
     });
+
+    // If running under systemd on Linux, restart the service 800ms after sending the HTTP response so dist/server.cjs reloads in memory
+    if (process.platform === "linux" && process.env.NODE_ENV === "production") {
+      setTimeout(() => {
+        try {
+          execSync("systemctl restart inventory-bot", { stdio: "ignore" });
+        } catch {
+          process.exit(0); // systemd Restart=always will respawn the process with the new bundle
+        }
+      }, 800);
+    }
   } catch (err: any) {
     addLog(`❌ خطا در بروزرسانی: ${err.message}`);
     res.status(500).json({
