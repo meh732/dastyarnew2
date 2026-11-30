@@ -6,10 +6,9 @@ import path from "path";
 import fs from "fs";
 import { Telegraf, Markup } from "telegraf";
 import * as XLSX from "xlsx";
-import { Api, TelegramClient, password as telegramPassword } from "telegram";
+import { TelegramClient } from "telegram";
 import { StringSession } from "telegram/sessions";
 import { NewMessage } from "telegram/events";
-import { ConnectionTCPObfuscated, ConnectionTCPFull } from "telegram/network/connection";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import { SocksProxyAgent } from "socks-proxy-agent";
 import { execSync, spawn } from "child_process";
@@ -27,31 +26,6 @@ function appendSystemLog(message: string, type: 'info' | 'error' | 'warn' = 'inf
   }
 }
 
-// Safe log formatter that handles Error, BigInt, and circular objects
-function formatLogArg(a: any): string {
-  if (a === null) return "null";
-  if (a === undefined) return "undefined";
-  if (typeof a === "string") return a;
-  if (typeof a === "bigint") return a.toString();
-  if (a instanceof Error) return a.stack || `${a.name}: ${a.message}`;
-  if (typeof a === "object") {
-    try {
-      const seen = new WeakSet();
-      return JSON.stringify(a, (_k, v) => {
-        if (typeof v === "bigint") return v.toString();
-        if (typeof v === "object" && v !== null) {
-          if (seen.has(v)) return "[Circular]";
-          seen.add(v);
-        }
-        return v;
-      });
-    } catch {
-      return String(a);
-    }
-  }
-  return String(a);
-}
-
 // Intercept console.log and console.error safely
 const originalConsoleLog = console.log;
 const originalConsoleError = console.error;
@@ -59,23 +33,20 @@ const originalConsoleWarn = console.warn;
 
 console.log = (...args: any[]) => {
   originalConsoleLog(...args);
-  try {
-    appendSystemLog(args.map(formatLogArg).join(' '), 'info');
-  } catch {}
+  const text = args.map(a => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ');
+  appendSystemLog(text, 'info');
 };
 
 console.error = (...args: any[]) => {
   originalConsoleError(...args);
-  try {
-    appendSystemLog(args.map(formatLogArg).join(' '), 'error');
-  } catch {}
+  const text = args.map(a => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ');
+  appendSystemLog(text, 'error');
 };
 
 console.warn = (...args: any[]) => {
   originalConsoleWarn(...args);
-  try {
-    appendSystemLog(args.map(formatLogArg).join(' '), 'warn');
-  } catch {}
+  const text = args.map(a => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ');
+  appendSystemLog(text, 'warn');
 };
 
 interface InventoryItem {
@@ -273,20 +244,13 @@ const sanitizeCode = (code: string | undefined | null): string => {
   return normalized.replace(/[^a-z0-9]/g, '');
 };
 
-const getPrimaryAdminId = (): string => {
-  const raw = String(state?.config?.adminId || process.env.ADMIN_ID || "").trim();
-  if (!raw) return "";
-  const first = raw.split(/[,;\s\n]+/).map(s => s.trim()).filter(Boolean)[0] || "";
-  return first;
-};
-
 const isAdmin = (ctx: any): boolean => {
   try {
     loadState();
     if (!ctx || !ctx.from) return false;
 
-    // Get admin config from state or env (normalize Persian/Arabic digits if pasted in Persian)
-    const rawAdminConfig = normalizePersianArabicNumbers(String(state?.config?.adminId || process.env.ADMIN_ID || "")).trim();
+    // Get admin config from state or env
+    const rawAdminConfig = String(state?.config?.adminId || process.env.ADMIN_ID || "").trim();
 
     // If no admin is configured at all, allow first user in private chat to claim initial setup
     if (!rawAdminConfig) {
@@ -324,88 +288,55 @@ const isAdmin = (ctx: any): boolean => {
   }
 };
 
-const compiledCodeRegexCache = new Map<string, RegExp | null>();
+const matchCodeInText = (text: string, code: string): boolean => {
+  const cleanTarget = sanitizeCode(code);
+  if (!cleanTarget) return false;
 
-function getCompiledCodeRegex(cleanTarget: string): RegExp | null {
-  if (compiledCodeRegexCache.has(cleanTarget)) {
-    return compiledCodeRegexCache.get(cleanTarget) || null;
+  // Ignore purely numeric codes of length < 4 to avoid matching quantities ("1", "2تا", etc.)
+  if (/^\d+$/.test(cleanTarget) && cleanTarget.length < 4) {
+    return false;
   }
-  let regex: RegExp | null = null;
-  try {
-    const escapedChars = cleanTarget.split('').map(char => char.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'));
-    let charPattern = '';
-    if (cleanTarget.length >= 9 && cleanTarget.endsWith('000')) {
-      const core = cleanTarget.slice(0, -3);
-      const coreEscaped = core.split('').map(c => c.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&')).join('[-.\\s/_]*');
-      charPattern = `${coreEscaped}([-.\\s/_]*(0[-.\\s/_]*0[-.\\s/_]*0|0[-.\\s/_]*0|0))?`;
-    } else {
-      charPattern = escapedChars.join('[-.\\s/_]*');
-    }
-    const regexStr = `(?<![a-zA-Z0-9])${charPattern}(?![a-zA-Z0-9])`;
-    regex = new RegExp(regexStr, 'i');
-  } catch {
-    regex = null;
+  if (cleanTarget.length < 3) {
+    return false;
   }
-  if (compiledCodeRegexCache.size > 5000) {
-    compiledCodeRegexCache.clear();
-  }
-  compiledCodeRegexCache.set(cleanTarget, regex);
-  return regex;
-}
 
-interface PreparedMatchContext {
-  normalizedText: string;
-  cleanTokens: string[];
-  tokenSet: Set<string>;
-}
-
-function prepareMatchContext(text: string): PreparedMatchContext {
   let normalizedText = normalizeLettersAndNumbers(text);
 
+  // 1. Separate Persian text attached directly to alphanumeric codes
+  // e.g. "جلوپنجره863501M000موجوده" -> "جلوپنجره 863501M000 موجوده"
   normalizedText = normalizedText
     .replace(/([\u0600-\u06FF]+)([a-zA-Z0-9])/g, '$1 $2')
     .replace(/([a-zA-Z0-9])([\u0600-\u06FF]+)/g, '$1 $2');
 
+  // Separate common attached automotive suffixes/words
   normalizedText = normalizedText.replace(
     /(?<=[a-zA-Z0-9\u0600-\u06FF])(اصلی|جنیون|کره|تایوان|چین|چپ|راست|جلو|عقب|استوک|نو|دست|عدد|جفت|شرکتی|وارداتی|ctr|mobis|mando|hiq|oem|lh|rh|fr|rr|fl|rl)(?=[^a-zA-Z0-9\u0600-\u06FF]|$)/gi,
     ' $1 '
   );
 
+  // 2. Token-level matching
+  // Split message by any punctuation and whitespace
   const rawTokens = normalizedText.split(/[\s,;:()[\]{}<>"'\n\r\t/\\+*!?#@$%^&=~|،؛ـ]+/);
   const cleanTokens: string[] = [];
-  const tokenSet = new Set<string>();
 
   for (const rawToken of rawTokens) {
     const clean = sanitizeCode(rawToken);
     if (clean) {
       cleanTokens.push(clean);
-      tokenSet.add(clean);
     }
   }
 
-  for (let i = 0; i < cleanTokens.length; i++) {
-    let combined = cleanTokens[i];
-    for (let window = 1; window <= 3 && i + window < cleanTokens.length; window++) {
-      combined += cleanTokens[i + window];
-      tokenSet.add(combined);
-    }
-  }
-
-  return { normalizedText, cleanTokens, tokenSet };
-}
-
-function matchPreparedCode(ctx: PreparedMatchContext, code: string): boolean {
-  const cleanTarget = sanitizeCode(code);
-  if (!cleanTarget) return false;
-  if (/^\d+$/.test(cleanTarget) && cleanTarget.length < 4) return false;
-  if (cleanTarget.length < 3) return false;
-
-  if (ctx.tokenSet.has(cleanTarget)) {
-    return true;
-  }
-
-  for (const cleanToken of ctx.tokenSet) {
+  // A. Single token exact match & OEM trailing zero match
+  for (const cleanToken of cleanTokens) {
+    // Skip purely numeric tokens < 4 chars
     if (/^\d+$/.test(cleanToken) && cleanToken.length < 4) continue;
+
+    // Exact Match (e.g. 863501M000 vs 86350-1M000)
+    if (cleanToken === cleanTarget) {
+      return true;
+    }
+
+    // OEM Automotive Trailing-Zero Equivalence (e.g. 863501M <-> 863501M000, 54830-2H <-> 54830-2H000)
     if (cleanTarget.length >= 7 && cleanToken.length >= 6) {
       if (cleanTarget.startsWith(cleanToken) && /^0+$/.test(cleanTarget.slice(cleanToken.length))) {
         return true;
@@ -418,35 +349,53 @@ function matchPreparedCode(ctx: PreparedMatchContext, code: string): boolean {
     }
   }
 
-  if (cleanTarget.length <= 28) {
-    const regex = getCompiledCodeRegex(cleanTarget);
-    if (regex && regex.test(ctx.normalizedText)) {
-      return true;
+  // B. Sliding window multi-token matching (for codes written with spaces like "86350 1M000" or "86350 1M 000")
+  for (let i = 0; i < cleanTokens.length; i++) {
+    let combined = cleanTokens[i];
+    for (let window = 1; window <= 3 && i + window < cleanTokens.length; window++) {
+      combined += cleanTokens[i + window];
+      if (combined === cleanTarget) {
+        return true;
+      }
+      if (cleanTarget.length >= 7 && combined.length >= 6) {
+        if (cleanTarget.startsWith(combined) && /^0+$/.test(cleanTarget.slice(combined.length))) {
+          return true;
+        }
+      }
+      if (combined.length >= 7 && cleanTarget.length >= 6) {
+        if (combined.startsWith(cleanTarget) && /^0+$/.test(combined.slice(cleanTarget.length))) {
+          return true;
+        }
+      }
     }
   }
 
-  return false;
-}
+  // C. Fallback: Multi-segment regex match for codes written with symbols/delimiters
+  try {
+    const escapedChars = cleanTarget.split('').map(char => {
+      return char.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
+    });
 
-const matchCodeInText = (text: string, code: string): boolean => {
-  const ctx = prepareMatchContext(text);
-  return matchPreparedCode(ctx, code);
-};
-
-function findMatchingInventoryItems(text: string, inventory: InventoryItem[], includeNames = false): InventoryItem[] {
-  if (!inventory || inventory.length === 0 || !text) return [];
-  const ctx = prepareMatchContext(text);
-  const normPlain = normalizeLettersAndNumbers(text);
-  return inventory.filter((item) => {
-    if (matchPreparedCode(ctx, item.code)) return true;
-    if (includeNames && item.name && item.name !== "بدون نام") {
-      if (matchPreparedCode(ctx, item.name)) return true;
-      const normName = normalizeLettersAndNumbers(item.name).trim();
-      if (normName.length >= 4 && normPlain.includes(normName)) return true;
+    let charPattern = '';
+    if (cleanTarget.length >= 9 && cleanTarget.endsWith('000')) {
+      const core = cleanTarget.slice(0, -3);
+      const coreEscaped = core.split('').map(c => c.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&')).join('[-.\\s/_]*');
+      charPattern = `${coreEscaped}([-.\\s/_]*(0[-.\\s/_]*0[-.\\s/_]*0|0[-.\\s/_]*0|0))?`;
+    } else {
+      charPattern = escapedChars.join('[-.\\s/_]*');
     }
-    return false;
-  });
-}
+
+    const regexStr = `(?<![a-zA-Z0-9])${charPattern}(?![a-zA-Z0-9])`;
+    const regex = new RegExp(regexStr, 'i');
+    if (regex.test(normalizedText)) {
+      return true;
+    }
+  } catch (err) {
+    // regex fallback
+  }
+
+  return false;
+};
 
 const isProd = process.env.NODE_ENV === "production";
 
@@ -543,29 +492,37 @@ function loadState(force = false) {
   }
   lastCheckedTime = now;
 
-  const primaryExists = fs.existsSync(DATA_FILE);
   try {
-    if (primaryExists) {
+    if (fs.existsSync(DATA_FILE)) {
       const stat = fs.statSync(DATA_FILE);
       if (!force && isLoaded && stat.mtimeMs === lastLoadedMtime) {
         return;
       }
       lastLoadedMtime = stat.mtimeMs;
-    } else if (!force && isLoaded && lastLoadedMtime === 0 && !fs.existsSync(BACKUP_FILE)) {
-      return;
     }
   } catch (e) {
     console.error("[State Load] Failed to check mtime", e);
   }
 
   let loadedSuccessfully = false;
+  let targetFile = DATA_FILE;
+
+  // Try to find any existing file
+  if (!fs.existsSync(targetFile)) {
+    if (fs.existsSync(BACKUP_FILE)) {
+      targetFile = BACKUP_FILE;
+    } else if (fs.existsSync(OLD_DATA_FILE)) {
+      targetFile = OLD_DATA_FILE;
+    } else if (fs.existsSync(WORKSPACE_DATA_FILE)) {
+      targetFile = WORKSPACE_DATA_FILE;
+    }
+  }
 
   const tryLoadFromFile = (filePath: string): boolean => {
     try {
       if (fs.existsSync(filePath)) {
         const raw = fs.readFileSync(filePath, "utf-8");
         if (!raw || raw.trim() === "") {
-          console.warn(`[State Load] File ${filePath} is empty, skipping.`);
           return false;
         }
         const saved = JSON.parse(raw);
@@ -598,50 +555,54 @@ function loadState(force = false) {
 
             // Save back to safe storage path if we migrated or loaded from backup
             if (filePath !== DATA_FILE) {
-              console.log(`[State Load] Successfully migrated/restored state from ${filePath} to safe path: ${DATA_FILE}`);
-              // Use direct write to initialize the main file safely
+              console.log(`[State Load] Migrated/restored state from ${filePath} to safe path: ${DATA_FILE}`);
               fs.writeFileSync(DATA_FILE, JSON.stringify(state, null, 2), "utf-8");
-              try {
-                lastLoadedMtime = fs.statSync(DATA_FILE).mtimeMs;
-              } catch {}
             }
             return true;
           }
         }
       }
     } catch (e) {
-      console.error(`[State Load] Error reading or parsing state file ${filePath}:`, e);
+      // Ignore reading errors gracefully on fallback checks
     }
     return false;
   };
 
-  // 1. Try primary file if it exists
-  if (primaryExists) {
+  const hasPrimary = fs.existsSync(DATA_FILE);
+  const hasBackup = fs.existsSync(BACKUP_FILE);
+  const hasOld = fs.existsSync(OLD_DATA_FILE);
+  const hasWorkspace = fs.existsSync(WORKSPACE_DATA_FILE);
+
+  if (!hasPrimary && !hasBackup && !hasOld && !hasWorkspace) {
+    if (!state.config.adminId && process.env.ADMIN_ID) {
+      state.config.adminId = process.env.ADMIN_ID;
+    }
+    if (!state.config.token && process.env.BOT_TOKEN) {
+      state.config.token = process.env.BOT_TOKEN;
+    }
+    isLoaded = true;
+    try {
+      saveState();
+    } catch (e) {}
+    return;
+  }
+
+  // 1. Try primary file
+  if (hasPrimary) {
     loadedSuccessfully = tryLoadFromFile(DATA_FILE);
   }
 
-  // 2. If primary failed or is missing, try backup file only if backup exists
-  const backupExists = DATA_FILE !== BACKUP_FILE && fs.existsSync(BACKUP_FILE);
-  if (!loadedSuccessfully && backupExists) {
-    if (primaryExists) {
-      console.warn("[State Load] Primary state file load failed. Trying backup file...");
-    }
+  // 2. Try backup file
+  if (!loadedSuccessfully && hasBackup) {
     loadedSuccessfully = tryLoadFromFile(BACKUP_FILE);
   }
 
-  // 3. If still not loaded, try distinct old/workspace fallback files that actually exist
-  if (!loadedSuccessfully) {
-    const fallbackFiles = Array.from(new Set([OLD_DATA_FILE, WORKSPACE_DATA_FILE]))
-      .filter((p) => p && p !== DATA_FILE && p !== BACKUP_FILE && fs.existsSync(p));
-    if (fallbackFiles.length > 0 && (primaryExists || backupExists)) {
-      console.warn("[State Load] Backup state file load failed. Trying old/workspace fallback files...");
-    }
-    for (const fallbackPath of fallbackFiles) {
-      if (tryLoadFromFile(fallbackPath)) {
-        loadedSuccessfully = true;
-        break;
-      }
-    }
+  // 3. Try old / workspace fallbacks
+  if (!loadedSuccessfully && hasOld) {
+    loadedSuccessfully = tryLoadFromFile(OLD_DATA_FILE);
+  }
+  if (!loadedSuccessfully && hasWorkspace) {
+    tryLoadFromFile(WORKSPACE_DATA_FILE);
   }
 
   // Fallback to .env variables if not set in state
@@ -819,32 +780,14 @@ function restoreFromBackupData(backupData: any): { success: boolean; summary: an
     restoredRules = state.config.userRules.length;
   }
 
-  // 3. Config restore (safely preserving sensitive token/adminId/userbot credentials if backup didn't specify them)
+  // 3. Config restore (safely preserving sensitive token/userbot credentials if backup didn't specify them)
   if (backupData.config && typeof backupData.config === 'object') {
-    const prevAdminId = state.config?.adminId || "";
-    const prevToken = state.config?.token || "";
-    const prevUserbotSession = state.config?.userbotSession || "";
-    const prevUserbotApiId = state.config?.userbotApiId;
-    const prevUserbotApiHash = state.config?.userbotApiHash;
-
-    const safeConfig: any = { ...backupData.config };
-    if (!String(safeConfig.token || "").trim()) {
-      delete safeConfig.token;
-      if (prevToken) safeConfig.token = prevToken;
-    }
-    if (!String(safeConfig.adminId || "").trim()) {
-      delete safeConfig.adminId;
-      if (prevAdminId) safeConfig.adminId = prevAdminId;
-    }
-    if (!String(safeConfig.userbotSession || "").trim()) {
-      delete safeConfig.userbotSession;
-      delete safeConfig.userbotApiId;
-      delete safeConfig.userbotApiHash;
-      if (prevUserbotSession) {
-        safeConfig.userbotSession = prevUserbotSession;
-        safeConfig.userbotApiId = prevUserbotApiId;
-        safeConfig.userbotApiHash = prevUserbotApiHash;
-      }
+    const safeConfig = { ...backupData.config };
+    if (!safeConfig.token && state.config.token) safeConfig.token = state.config.token;
+    if (!safeConfig.userbotSession && state.config.userbotSession) {
+      safeConfig.userbotSession = state.config.userbotSession;
+      safeConfig.userbotApiId = state.config.userbotApiId;
+      safeConfig.userbotApiHash = state.config.userbotApiHash;
     }
     state.config = { ...state.config, ...safeConfig };
   }
@@ -887,10 +830,8 @@ const processGroupQueue = async () => {
       } catch (err) {
         console.error("Error executing queued group message task:", err);
       }
-      // Small delay only between tasks that actually send Telegram messages to avoid 429 rate limits
-      if (groupMessageQueue.length > 0) {
-        await new Promise(resolve => setTimeout(resolve, 200));
-      }
+      // Delay of 300ms protects against Telegram API rate limits (avoiding concurrent 429 when sending/forwarding in rapid succession)
+      await new Promise(resolve => setTimeout(resolve, 300));
     }
   }
   isProcessingGroupQueue = false;
@@ -930,344 +871,155 @@ function isPurchaseRequest(rawText: string): boolean {
 }
 
 let userbotClient: TelegramClient | null = null;
-let startUserbotPromise: Promise<boolean> | null = null;
-const userbotChatCache = new Map<string, { chat: any; cachedAt: number }>();
-const userbotSenderCache = new Map<string, { sender: any; cachedAt: number }>();
-const CACHE_TTL_MS = 10 * 60 * 1000;
 
-function isUserbotAuthRevokedError(err: any): boolean {
-  const combined = `${err?.errorMessage || ""} ${err?.message || ""} ${String(err || "")}`.toUpperCase();
-  return (
-    combined.includes("AUTH_KEY_UNREGISTERED") ||
-    combined.includes("AUTH_KEY_INVALID") ||
-    combined.includes("SESSION_REVOKED") ||
-    combined.includes("SESSION_EXPIRED") ||
-    combined.includes("USER_DEACTIVATED") ||
-    combined.includes("UNAUTHORIZED")
-  );
-}
-
-function isUserbotAuthDuplicatedError(err: any): boolean {
-  const combined = `${err?.errorMessage || ""} ${err?.message || ""} ${String(err || "")}`.toUpperCase();
-  return combined.includes("AUTH_KEY_DUPLICATED");
-}
-
-async function destroyTelegramClientSafely(client: TelegramClient | null | undefined) {
-  if (!client) return;
-  try {
-    await Promise.race([
-      client.destroy(),
-      new Promise(resolve => setTimeout(resolve, 2500))
-    ]);
-  } catch {
+async function stopUserbot() {
+  if (userbotClient) {
     try {
-      await client.disconnect();
-    } catch {}
+      await userbotClient.disconnect();
+    } catch (e) {}
+    userbotClient = null;
   }
 }
 
-async function connectGramJsClientWithFallback(
-  sessionString: string,
-  apiId: number,
-  apiHash: string,
-  opts: {
-    proxyConfig?: ReturnType<typeof getGramJsProxyConfig>;
-    forAuth?: boolean;
-    preferredObfuscated?: boolean;
-  } = {}
-): Promise<{ client: TelegramClient; useObfuscated: boolean }> {
-  const { proxyConfig, forAuth = false, preferredObfuscated = true } = opts;
-  const transports: Array<{ useObfuscated: boolean; label: string }> = preferredObfuscated
-    ? [
-        { useObfuscated: true, label: "TCPObfuscated" },
-        { useObfuscated: false, label: "TCPFull" },
-      ]
-    : [
-        { useObfuscated: false, label: "TCPFull" },
-        { useObfuscated: true, label: "TCPObfuscated" },
-      ];
+async function startUserbot() {
+  await stopUserbot();
 
-  let lastError: any = null;
+  if (!state.config.userbotSession || !state.config.userbotApiId || !state.config.userbotApiHash) {
+    return false;
+  }
 
-  for (const transport of transports) {
-    const client = new TelegramClient(
-      new StringSession(sessionString),
-      apiId,
-      apiHash,
-      {
-        connection: transport.useObfuscated ? ConnectionTCPObfuscated : ConnectionTCPFull,
-        connectionRetries: forAuth ? 2 : 4,
-        retryDelay: forAuth ? 400 : 1000,
-        timeout: forAuth ? 8 : 12,
-        floodSleepThreshold: forAuth ? 0 : 10,
-        autoReconnect: !forAuth,
-        deviceModel: "Desktop",
-        systemVersion: "Windows 10",
-        appVersion: "4.16.6",
-        langCode: "en",
-        systemLangCode: "en",
+  if (state.config.userbotEnabled === false) {
+    return false;
+  }
+
+  try {
+    const session = new StringSession(state.config.userbotSession);
+    const proxyConfig = getGramJsProxyConfig(state.config.proxyUrl);
+    userbotClient = new TelegramClient(
+      session,
+      Number(state.config.userbotApiId),
+      state.config.userbotApiHash,
+      { 
+        connectionRetries: 10,
+        floodSleepThreshold: 60,
+        autoReconnect: true,
         ...(proxyConfig ? { proxy: proxyConfig } : {})
       }
     );
 
-    try {
-      const connectTimeoutMs = forAuth ? 11000 : 15000;
-      const connectedOk = await Promise.race([
-        client.connect(),
-        new Promise<boolean>((_, reject) =>
-          setTimeout(() => reject(new Error(`مهلت زمانی اتصال به سرور تلگرام (${Math.round(connectTimeoutMs / 1000)} ثانیه) به پایان رسید.`)), connectTimeoutMs)
-        )
-      ]);
+    await userbotClient.connect();
 
-      if (connectedOk && client.connected) {
-        return { client, useObfuscated: transport.useObfuscated };
-      }
-
-      lastError = new Error(`اتصال از طریق ${transport.label} برقرار نشد.`);
-    } catch (err: any) {
-      lastError = err;
-      console.warn(`[Userbot] ${transport.label} connect attempt failed:`, err?.message || err);
-    }
-
-    await destroyTelegramClientSafely(client);
-  }
-
-  throw lastError || new Error("امکان اتصال به سرور تلگرام برقرار نشد. در صورت استفاده از پروکسی آدرس پروکسی را بررسی کنید یا اتصال مستقیم را امتحان کنید.");
-}
-
-async function invalidateDeadUserbotSession(reason: string) {
-  console.warn(`⚠️ Userbot session is invalid/logged out (${reason}). Clearing session so re-login is available.`);
-  await stopUserbot();
-  userbotChatCache.clear();
-  userbotSenderCache.clear();
-  cachedDialogsResult = null;
-  if (state.config) {
-    state.config.userbotSession = undefined;
-    state.config.userbotEnabled = false;
-  }
-  saveState();
-}
-
-async function stopUserbot() {
-  if (userbotClient) {
-    const clientToStop = userbotClient;
-    userbotClient = null;
-    await destroyTelegramClientSafely(clientToStop);
-  }
-}
-
-async function startUserbot(): Promise<boolean> {
-  if (startUserbotPromise) {
-    return startUserbotPromise;
-  }
-  startUserbotPromise = (async () => {
-    await stopUserbot();
-
-    if (!state.config.userbotSession || !state.config.userbotApiId || !state.config.userbotApiHash) {
-      return false;
-    }
-
-    if (state.config.userbotEnabled === false) {
-      return false;
-    }
-
-    let client: TelegramClient | null = null;
-    try {
-      const proxyConfig = getGramJsProxyConfig(state.config.proxyUrl);
-      const connectedResult = await connectGramJsClientWithFallback(
-        state.config.userbotSession,
-        Number(state.config.userbotApiId),
-        state.config.userbotApiHash,
-        { proxyConfig, forAuth: false, preferredObfuscated: true }
-      );
-      client = connectedResult.client;
-
-      // Verify that the saved session (e.g. from backup or previous run) is still authorized by Telegram
-      let me: any = null;
+    userbotClient.addEventHandler(async (event: any) => {
       try {
-        me = await client.getMe();
-      } catch (authErr: any) {
-        if (isUserbotAuthDuplicatedError(authErr)) {
-          console.warn("⚠️ Userbot transient AUTH_KEY_DUPLICATED during startup; keeping saved session and retrying on next supervisor cycle.");
-          await destroyTelegramClientSafely(client);
-          return false;
-        }
-        if (isUserbotAuthRevokedError(authErr)) {
-          await destroyTelegramClientSafely(client);
-          await invalidateDeadUserbotSession(authErr?.errorMessage || authErr?.message || "AUTH_REVOKED");
-          return false;
-        }
-        console.warn("Userbot getMe check failed transiently:", authErr);
-      }
-      if (!me) {
-        const isAuth = await client.isUserAuthorized().catch(() => null);
-        if (isAuth === false) {
-          await destroyTelegramClientSafely(client);
-          await invalidateDeadUserbotSession("NOT_AUTHORIZED");
-          return false;
-        }
-      }
+        const message = event.message;
+        if (!message || !message.text) return;
 
-      userbotClient = client;
+        // Skip userbot functions if userbot is disabled
+        if (state.config.userbotEnabled === false) return;
 
-      client.addEventHandler(async (event: any) => {
+        // 1. Get chat details first
+        let chat: any = null;
         try {
-          const message = event.message;
-          if (!message || !message.text) return;
+          chat = await message.getChat();
+        } catch (e) {
+          console.warn("getChat failed inside Userbot event handler, using peer details", e);
+        }
 
-          // Skip userbot functions if userbot is disabled
-          if (state.config.userbotEnabled === false) return;
+        const chatIdObject = message.chatId || (chat ? chat.id : null);
+        if (!chatIdObject) return;
 
-          // CRITICAL: Never scan private chats (DMs, Saved Messages, or bot chats like Dastyarbot) or outgoing self messages
-          if (event.isPrivate) return;
-          if (message.out) return;
+        const chatId = String(chatIdObject);
+        const chatTitle = chat ? (chat.title || "گروه") : "گروه تحت پایش سلف";
+        const chatUsername = chat?.username ? String(chat.username) : "";
 
-          // Skip bot's own notification templates to prevent feedback loops
-          if (
-            message.text.includes("اطلاع‌رسانی ویژه: پیام از شخص تحت پایش") ||
-            message.text.includes("ثبت درخواست خرید جدید") ||
-            message.text.includes("ربات در گروه جدیدی") ||
-            message.text.includes("مدیر گرامی، برای مدیریت از دکمه‌های شیشه‌ای")
-          ) {
-            return;
-          }
+        // Skip if chat title indicates deleted, deactivated, or inactive group
+        const lowerTitle = (chatTitle || "").toLowerCase();
+        if (
+          lowerTitle.includes("deleted account") || 
+          lowerTitle.includes("deactivated") || 
+          lowerTitle.includes("حذف شده") || 
+          lowerTitle.includes("حذفی")
+        ) {
+          return; // Skip deleted/inactive groups
+        }
 
-          // Fast pre-check: if there are no enabled user rules AND this isn't a purchase request, skip all RPCs
-          const hasEnabledRules = (state.config.userRules || []).some(r => r.enabled);
-          const looksLikePurchase = isPurchaseRequest(message.text);
-          if (!hasEnabledRules && !looksLikePurchase) {
-            return;
-          }
+        // Check if targeted to specific userbot groups (Watchlist)
+        if (state.config.userbotGroups && state.config.userbotGroups.trim() !== "") {
+          const watched = state.config.userbotGroups.split(",")
+            .map(x => x.trim().toLowerCase())
+            .filter(Boolean);
+          if (watched.length > 0) {
+            const normalizeId = (id: string) => id.trim().toLowerCase().replace(/^-100/, "").replace(/^-/, "");
+            const normChatId = normalizeId(chatId);
+            
+            const cleanStringForMatch = (s: string) => {
+              const normalized = normalizePersianArabicNumbers(s).toLowerCase();
+              return normalized.replace(/[^a-zA-Z0-9\u0600-\u06FF]/g, "");
+            };
+            const normChatTitle = cleanStringForMatch(chatTitle || "");
 
-          // 1. Get chat details (cached by chatId to avoid hammering MTProto getChat)
-          const rawChatId = message.chatId ? String(message.chatId) : "";
-          let chat: any = null;
-          if (rawChatId) {
-            const cached = userbotChatCache.get(rawChatId);
-            if (cached && (Date.now() - cached.cachedAt < CACHE_TTL_MS)) {
-              chat = cached.chat;
-            }
-          }
-          if (!chat) {
-            try {
-              chat = await message.getChat();
-              if (chat && rawChatId) {
-                if (userbotChatCache.size > 1000) userbotChatCache.clear();
-                userbotChatCache.set(rawChatId, { chat, cachedAt: Date.now() });
-              }
-            } catch (e) {
-              console.warn("getChat failed inside Userbot event handler, using peer details", e);
-            }
-          }
-
-          // Double-check chat is not a private User chat
-          if (chat?.className === "User" || (!event.isGroup && !event.isChannel && chat?.className !== "Chat" && chat?.className !== "Channel")) {
-            return;
-          }
-
-          const chatIdObject = message.chatId || (chat ? chat.id : null);
-          if (!chatIdObject) return;
-
-          const chatId = String(chatIdObject);
-          const chatTitle = chat ? (chat.title || "گروه") : "گروه تحت پایش سلف";
-          const chatUsername = chat?.username ? String(chat.username) : "";
-
-          // Skip if chat title indicates deleted, deactivated, or inactive group
-          const lowerTitle = (chatTitle || "").toLowerCase();
-          if (
-            lowerTitle.includes("deleted account") || 
-            lowerTitle.includes("deactivated") || 
-            lowerTitle.includes("حذف شده") || 
-            lowerTitle.includes("حذفی")
-          ) {
-            return; // Skip deleted/inactive groups
-          }
-
-          // Check if targeted to specific userbot groups (Watchlist)
-          if (state.config.userbotGroups && state.config.userbotGroups.trim() !== "") {
-            const watched = state.config.userbotGroups.split(",")
-              .map(x => x.trim().toLowerCase())
-              .filter(Boolean);
-            if (watched.length > 0) {
-              const normalizeId = (id: string) => id.trim().toLowerCase().replace(/^-100/, "").replace(/^-/, "");
-              const normChatId = normalizeId(chatId);
+            const isMatch = watched.some(w => {
+              const normW = normalizeId(w);
               
-              const cleanStringForMatch = (s: string) => {
-                const normalized = normalizePersianArabicNumbers(s).toLowerCase();
-                return normalized.replace(/[^a-zA-Z0-9\u0600-\u06FF]/g, "");
-              };
-              const normChatTitle = cleanStringForMatch(chatTitle || "");
-
-              const isMatch = watched.some(w => {
-                const normW = normalizeId(w);
-                if (normChatId === normW) return true;
-                if (chatUsername) {
-                  const cleanU = chatUsername.toLowerCase().replace(/^@/, "");
-                  const cleanW = w.replace(/^@/, "");
-                  if (cleanU === cleanW) return true;
-                }
-                const normWTitle = cleanStringForMatch(w);
-                if (normWTitle && (normChatTitle.includes(normWTitle) || normWTitle.includes(normChatTitle))) {
-                  return true;
-                }
-                return false;
-              });
-
-              if (!isMatch) return; // ignore unwatched chat
-            }
-          }
-
-          // 2. Identify sender details (cached by senderId to prevent repeated getSender RPCs)
-          const rawSenderId = message.senderId ? String(message.senderId) : "";
-          let sender: any = null;
-          if (rawSenderId) {
-            const cachedS = userbotSenderCache.get(rawSenderId);
-            if (cachedS && (Date.now() - cachedS.cachedAt < CACHE_TTL_MS)) {
-              sender = cachedS.sender;
-            }
-          }
-          if (!sender) {
-            sender = await message.getSender().catch(() => null);
-            if (sender && rawSenderId) {
-              if (userbotSenderCache.size > 3000) userbotSenderCache.clear();
-              userbotSenderCache.set(rawSenderId, { sender, cachedAt: Date.now() });
-            }
-          }
-          if (sender?.bot) return; // Ignore messages sent by bots
-          const senderId = sender ? String(sender.id) : rawSenderId;
-          if (botMe?.id && senderId === String(botMe.id)) return;
-          const senderFirstName = sender ? (sender.firstName || "") : "";
-          const senderLastName = sender ? (sender.lastName || "") : "";
-          const senderFullName = (senderFirstName + " " + senderLastName).trim();
-          const senderUsername = sender ? (sender.username || "") : "";
-
-          // 3. Check specific person rules (قوانین افراد خاص: VIP اطلاع‌رسانی اجباری یا بلاک‌لیست)
-          const matchedUserRule = findMatchingUserRule(senderId, senderUsername, state.config.userRules);
-
-          if (matchedUserRule) {
-            // Rule Action A: NEVER_NOTIFY (نادیده گرفتن کامل پیام این شخص حتی در صورت وجود کالا)
-            if (matchedUserRule.action === "NEVER_NOTIFY") {
-              console.log(`[Userbot] Muted/Ignored message from ${senderId} (@${senderUsername}) per rule: ${matchedUserRule.name || matchedUserRule.target}`);
-              return; // Completely drop this message
-            }
-
-            // Rule Action B: ALWAYS_NOTIFY (اطلاع‌رسانی تحت هر شرایطی - حتی اگر کالا در لیست انبار نباشد)
-            if (matchedUserRule.action === "ALWAYS_NOTIFY") {
-              console.log(`[Userbot] ALWAYS_NOTIFY triggered for ${senderId} (@${senderUsername}) per rule: ${matchedUserRule.name || matchedUserRule.target}`);
+              // 1. Match by ID
+              if (normChatId === normW) return true;
               
-              const matchedItems = findMatchingInventoryItems(message.text, state.inventory, false);
-
-              let vipNotifyMsg = `🌟 <b>اطلاع‌رسانی ویژه: پیام از شخص تحت پایش اختصاصی (VIP)</b>\n\n`;
-              if (matchedUserRule.name) {
-                vipNotifyMsg += `🏷️ <b>عنوان قانون:</b> ${escapeHtml(matchedUserRule.name)}\n`;
+              // 2. Match by Username (ignores @ and is case-insensitive)
+              if (chatUsername) {
+                const cleanU = chatUsername.toLowerCase().replace(/^@/, "");
+                const cleanW = w.replace(/^@/, "");
+                if (cleanU === cleanW) return true;
               }
-            vipNotifyMsg += `👥 <b>گروه:</b> ${escapeHtml(chatTitle)}\n`;
-            vipNotifyMsg += `🆔 <b>آیدی گروه:</b> <code>\u200E${escapeHtml(chatId)}</code>\n\n`;
+
+              // 3. Match by Group Title (ignores spaces, dots, and is case-insensitive)
+              const normWTitle = cleanStringForMatch(w);
+              if (normWTitle && (normChatTitle.includes(normWTitle) || normWTitle.includes(normChatTitle))) {
+                return true;
+              }
+
+              return false;
+            });
+
+            if (!isMatch) return; // ignore unwatched chat
+          }
+        }
+
+        // 2. Identify sender details
+        const sender = await message.getSender().catch(() => null);
+        const senderId = sender ? String(sender.id) : String(message.senderId || "");
+        const senderFirstName = sender ? (sender.firstName || "") : "";
+        const senderLastName = sender ? (sender.lastName || "") : "";
+        const senderFullName = (senderFirstName + " " + senderLastName).trim();
+        const senderUsername = sender ? (sender.username || "") : "";
+
+        // 3. Check specific person rules (قوانین افراد خاص: VIP اطلاع‌رسانی اجباری یا بلاک‌لیست)
+        const matchedUserRule = findMatchingUserRule(senderId, senderUsername, state.config.userRules);
+
+        if (matchedUserRule) {
+          // Rule Action A: NEVER_NOTIFY (نادیده گرفتن کامل پیام این شخص حتی در صورت وجود کالا)
+          if (matchedUserRule.action === "NEVER_NOTIFY") {
+            console.log(`[Userbot] Muted/Ignored message from ${senderId} (@${senderUsername}) per rule: ${matchedUserRule.name || matchedUserRule.target}`);
+            return; // Completely drop this message
+          }
+
+          // Rule Action B: ALWAYS_NOTIFY (اطلاع‌رسانی تحت هر شرایطی - حتی اگر کالا در لیست انبار نباشد)
+          if (matchedUserRule.action === "ALWAYS_NOTIFY") {
+            console.log(`[Userbot] ALWAYS_NOTIFY triggered for ${senderId} (@${senderUsername}) per rule: ${matchedUserRule.name || matchedUserRule.target}`);
+            
+            const normalizedText = normalizePersianArabicNumbers(message.text);
+            const matchedItems = state.inventory.filter(item => matchCodeInText(normalizedText, item.code));
+
+            let vipNotifyMsg = `🌟 <b>اطلاع‌رسانی ویژه: پیام از شخص تحت پایش اختصاصی (VIP)!</b>\n\n`;
+            if (matchedUserRule.name) {
+              vipNotifyMsg += `🏷️ <b>عنوان قانون:</b> <code>${escapeHtml(matchedUserRule.name)}</code>\n`;
+            }
+            vipNotifyMsg += `👥 <b>مشخصات گروه:</b> ${escapeHtml(chatTitle)}\n`;
+            vipNotifyMsg += `🆔 <b>آیدی گروه:</b> <code>${chatId}</code>\n\n`;
 
             vipNotifyMsg += `👤 <b>مشخصات فرستنده:</b>\n`;
-            vipNotifyMsg += `🔹 <b>نام:</b> <a href="tg://user?id=${senderId}">${escapeHtml(senderFullName || "ناشناس")}</a>\n`;
-            vipNotifyMsg += `🔹 <b>نام کاربری:</b> ${senderUsername ? `<a href="https://t.me/${escapeHtml(senderUsername)}">@${escapeHtml(senderUsername)}</a>` : "ندارد"}\n`;
-            vipNotifyMsg += `🆔 <b>آیدی عددی:</b> <code>\u200E${escapeHtml(senderId)}</code>\n\n`;
+            vipNotifyMsg += `🔹 نام: <a href="tg://user?id=${senderId}"><b>${escapeHtml(senderFullName || "ناشناس")}</b></a>\n`;
+            vipNotifyMsg += `🔹 نام کاربری: <a href="tg://user?id=${senderId}">${senderUsername ? `@${escapeHtml(senderUsername)}` : "بدون‌یوزرنیم"}</a>\n`;
+            vipNotifyMsg += `🆔 <b>آیدی عددی:</b> <a href="tg://user?id=${senderId}"><code>${senderId}</code></a>\n\n`;
 
             if (matchedItems.length > 0) {
               vipNotifyMsg += `📦 <b>کالاهای تطبیق‌یافته در انبار:</b>\n\n`;
@@ -1283,22 +1035,21 @@ async function startUserbot(): Promise<boolean> {
                   date: new Date().toISOString()
                 });
 
-                vipNotifyMsg += `✅ <b>کد محصول:</b> <code>\u200E${escapeHtml(item.code)}</code>\n`;
+                vipNotifyMsg += `✅ <b>کد محصول:</b> <code>${escapeHtml(item.code)}</code>\n`;
                 vipNotifyMsg += `🔸 <b>نام محصول:</b> ${escapeHtml(item.name)}\n`;
                 vipNotifyMsg += `🔢 <b>موجودی در انبار:</b> <b>${escapeHtml(String(item.stock))}</b>\n\n`;
               }
             } else {
-              vipNotifyMsg += `ℹ️ <i>کدهای این پیام در انبار نبود، اما طبق قانون شخص ویژه (VIP) برای شما ارسال شد.</i>\n\n`;
+              vipNotifyMsg += `ℹ️ <i>کدهای پیام در انبار شما نبود، ولی طبق قانون شخص ویژه (Always Notify) برای شما ارسال شد.</i>\n\n`;
             }
 
-            vipNotifyMsg += `📝 <b>متن کامل پیام فرستنده:</b>\n« ${escapeHtml(message.text)} »`;
+            vipNotifyMsg += `📝 <b>متن کامل پیام فرستنده:</b>\n« ${escapeHtml(message.text)} »\n\n`;
             saveState();
 
-            const targetAdminId = getPrimaryAdminId();
             let notifiedAdminByBot = false;
-            if (bot && targetAdminId) {
+            if (bot && state.config.adminId) {
               try {
-                await bot.telegram.sendMessage(targetAdminId, vipNotifyMsg, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
+                await bot.telegram.sendMessage(state.config.adminId, vipNotifyMsg, { parse_mode: 'HTML' });
                 notifiedAdminByBot = true;
               } catch (notifyErr) {
                 console.error("Failed to notify admin via main Bot:", notifyErr);
@@ -1306,9 +1057,9 @@ async function startUserbot(): Promise<boolean> {
             }
 
             // Fallback: Notify admin directly via Userbot PV
-            if (!notifiedAdminByBot && targetAdminId && userbotClient) {
+            if (!notifiedAdminByBot && state.config.adminId && userbotClient) {
               try {
-                const target = (botMe && botMe.username) ? botMe.username : targetAdminId;
+                const target = (botMe && botMe.username) ? botMe.username : state.config.adminId;
                 await userbotClient.sendMessage(target, {
                   message: vipNotifyMsg,
                   parseMode: 'html'
@@ -1319,9 +1070,9 @@ async function startUserbot(): Promise<boolean> {
             }
 
             // Forward original message to admin for full context (if not explicitly disabled in rule)
-            if (matchedUserRule.forwardMessage !== false && targetAdminId && userbotClient) {
+            if (matchedUserRule.forwardMessage !== false && state.config.adminId && userbotClient) {
               try {
-                const forwardTarget = (botMe && botMe.username) ? botMe.username : targetAdminId;
+                const forwardTarget = (botMe && botMe.username) ? botMe.username : state.config.adminId;
                 await userbotClient.forwardMessages(forwardTarget, {
                   messages: [message.id],
                   fromPeer: chatIdObject
@@ -1336,23 +1087,24 @@ async function startUserbot(): Promise<boolean> {
         }
 
         // 4. Standard Message Processing (Check purchase intent and inventory items)
-        if (!looksLikePurchase) return;
+        if (!isPurchaseRequest(message.text)) return;
 
-        const matchedItems = findMatchingInventoryItems(message.text, state.inventory, false);
+        const normalizedText = normalizePersianArabicNumbers(message.text);
+        const matchedItems = state.inventory.filter(item => matchCodeInText(normalizedText, item.code));
         if (matchedItems.length === 0) return;
 
         const foundItems = matchedItems;
 
         if (foundItems.length > 0) {
-          let adminNotifyMsg = `📥 <b>ثبت درخواست خرید جدید از طریق ربات کاربر (سلف)</b>\n\n`;
-          adminNotifyMsg += `👥 <b>گروه:</b> ${escapeHtml(chatTitle)}\n`;
-          adminNotifyMsg += `🆔 <b>آیدی گروه:</b> <code>\u200E${escapeHtml(chatId)}</code>\n\n`;
+          let adminNotifyMsg = `📥 <b>ثبت درخواست خرید جدید از طریق ربات کاربر (سلف)!</b>\n\n`;
+          adminNotifyMsg += `👥 <b>مشخصات گروه:</b> ${escapeHtml(chatTitle)}\n`;
+          adminNotifyMsg += `🆔 <b>آیدی گروه:</b> <code>${chatId}</code>\n\n`;
 
           adminNotifyMsg += `👤 <b>مشخصات خریدار:</b>\n`;
-          adminNotifyMsg += `🔹 <b>نام:</b> <a href="tg://user?id=${senderId}">${escapeHtml((senderFirstName + " " + senderLastName).trim() || "ناشناس")}</a>\n`;
-          adminNotifyMsg += `🔹 <b>نام کاربری:</b> ${senderUsername ? `<a href="https://t.me/${escapeHtml(senderUsername)}">@${escapeHtml(senderUsername)}</a>` : "ندارد"}\n`;
-          adminNotifyMsg += `🆔 <b>آیدی عددی:</b> <code>\u200E${escapeHtml(senderId)}</code>\n\n`;
-          adminNotifyMsg += `📦 <b>کالاهای اسکن‌شده:</b>\n\n`;
+          adminNotifyMsg += `🔹 نام: <a href="tg://user?id=${senderId}"><b>${escapeHtml((senderFirstName + " " + senderLastName).trim() || "ناشناس")}</b></a>\n`;
+          adminNotifyMsg += `🔹 نام کاربری: <a href="tg://user?id=${senderId}">${senderUsername ? `@${escapeHtml(senderUsername)}` : "بدون‌یوزرنیم"}</a>\n`;
+          adminNotifyMsg += `🆔 <b>آیدی عددی خریدار:</b> <a href="tg://user?id=${senderId}"><code>${senderId}</code></a>\n\n`;
+          adminNotifyMsg += `📦 <b>کالاهای اسکن‌شده:</b> \n\n`;
 
           let hasAvailable = false;
           for (const item of foundItems) {
@@ -1370,7 +1122,7 @@ async function startUserbot(): Promise<boolean> {
                  date: new Date().toISOString()
               });
 
-              adminNotifyMsg += `✅ <b>کد محصول:</b> <code>\u200E${escapeHtml(item.code)}</code>\n`;
+              adminNotifyMsg += `✅ <b>کد محصول:</b> <code>${escapeHtml(item.code)}</code>\n`;
               adminNotifyMsg += `🔸 <b>نام محصول:</b> ${escapeHtml(item.name)}\n`;
               adminNotifyMsg += `🔢 <b>موجودی در انبار:</b> <b>${escapeHtml(String(item.stock))}</b>\n\n`;
 
@@ -1404,13 +1156,12 @@ async function startUserbot(): Promise<boolean> {
 
           if (hasAvailable) {
             saveState();
-            adminNotifyMsg += `📝 <b>متن پیام خریدار:</b>\n« ${escapeHtml(message.text)} »`;
+            adminNotifyMsg += `📝 <b>متن پیام خریدار:</b>\n« ${escapeHtml(message.text)} »\n\n`;
 
-            const targetAdminId = getPrimaryAdminId();
             let notifiedAdminByBot = false;
-            if (bot && targetAdminId) {
+            if (bot && state.config.adminId) {
               try {
-                await bot.telegram.sendMessage(targetAdminId, adminNotifyMsg, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
+                await bot.telegram.sendMessage(state.config.adminId, adminNotifyMsg, { parse_mode: 'HTML' });
                 notifiedAdminByBot = true;
               } catch (notifyErr) {
                 console.error("Failed to notify admin via main Bot:", notifyErr);
@@ -1418,9 +1169,9 @@ async function startUserbot(): Promise<boolean> {
             }
 
             // Fallback: Notify admin directly via Userbot PV!
-            if (!notifiedAdminByBot && targetAdminId && userbotClient) {
+            if (!notifiedAdminByBot && state.config.adminId && userbotClient) {
               try {
-                const target = (botMe && botMe.username) ? botMe.username : targetAdminId;
+                const target = (botMe && botMe.username) ? botMe.username : state.config.adminId;
                 await userbotClient.sendMessage(target, {
                   message: adminNotifyMsg,
                   parseMode: 'html'
@@ -1431,9 +1182,9 @@ async function startUserbot(): Promise<boolean> {
             }
 
             // Forward the original post to admin for context
-            if (targetAdminId && userbotClient) {
+            if (state.config.adminId && userbotClient) {
               try {
-                const forwardTarget = (botMe && botMe.username) ? botMe.username : targetAdminId;
+                const forwardTarget = (botMe && botMe.username) ? botMe.username : state.config.adminId;
                 await userbotClient.forwardMessages(forwardTarget, {
                   messages: [message.id],
                   fromPeer: chatIdObject
@@ -1453,15 +1204,8 @@ async function startUserbot(): Promise<boolean> {
     return true;
   } catch (err) {
     console.error("Failed to start Userbot client", err);
-    if (client && client !== userbotClient) {
-      await destroyTelegramClientSafely(client);
-    }
     return false;
-  } finally {
-    startUserbotPromise = null;
   }
-  })();
-  return startUserbotPromise;
 }
 
 const showInventoryPage = async (ctx: any, page: number, isEdit = false) => {
@@ -1531,75 +1275,54 @@ const showInventoryPage = async (ctx: any, page: number, isEdit = false) => {
   }
 };
 
-let botLaunchPromise: Promise<void> | null = null;
-let startBotPromise: Promise<boolean> | null = null;
-let isStoppingBot = false;
-
-async function stopBotCleanly(reason = "restart") {
-  const prevBot = bot;
-  const prevLaunch = botLaunchPromise;
-  if (!prevBot) return;
-  isStoppingBot = true;
-  bot = null;
-  try {
-    prevBot.stop(reason);
-  } catch {}
-  if (prevLaunch) {
-    await Promise.race([
-      prevLaunch.catch(() => {}),
-      new Promise(resolve => setTimeout(resolve, 1500))
-    ]);
-  }
-  botLaunchPromise = null;
-  isStoppingBot = false;
-}
-
-async function startBot(): Promise<boolean> {
-  if (startBotPromise) {
-    return startBotPromise;
-  }
-  startBotPromise = (async () => {
-    await stopBotCleanly('restart');
-
-    if (!state.config.token || !state.config.adminId) {
-      state.isRunning = false;
-      saveState();
-      return false;
-    }
-
+async function startBot() {
+  if (bot) {
     try {
-      const agent = getTelegrafProxyAgent(state.config.proxyUrl);
-      const newBot = new Telegraf(state.config.token, agent ? { telegram: { agent } } : undefined);
-      bot = newBot;
+      bot.stop();
+    } catch (e) {}
+  }
 
-      // Middleware to hot-reload state on every bot request to stay synced across processes
-      newBot.use(async (ctx: any, next: any) => {
-        loadState();
-        return await next();
-      });
+  if (!state.config.token || !state.config.adminId) {
+    state.isRunning = false;
+    saveState();
+    return false;
+  }
 
-      // Retrieve bot details quickly; configure commands asynchronously so polling is never delayed
-      try {
-        botMe = await newBot.telegram.getMe();
-        const adminCommands = [
-          { command: 'start', description: '🏠 شروع و پنل مدیریت' },
-          { command: 'settings', description: '⚙️ تنظیمات ربات' },
-          { command: 'rules', description: '👥 اشخاص و قوانین مانیتورینگ' },
-          { command: 'backup', description: '💾 پشتیبان‌گیری و بازگردانی' },
-          { command: 'add', description: '➕ افزودن دستی کالا' },
-          { command: 'delete', description: '🗑️ حذف دستی کالا' },
-          { command: 'setmsg', description: '📝 تغییر پیام خریدار' },
-          { command: 'help', description: '💡 راهنمای کامل' }
-        ];
-        newBot.telegram.setMyCommands([]).then(() => {
-          return newBot.telegram.setMyCommands(adminCommands, { scope: { type: 'all_private_chats' } });
-        }).catch((cmdErr) => {
-          console.warn("Background setMyCommands warning:", cmdErr);
-        });
-        console.log(`Bot @${botMe.username} is connected.`);
-      } catch (cmdErr) {
-        console.error("Failed to get bot details", cmdErr);
-      }
+  try {
+    const agent = getTelegrafProxyAgent(state.config.proxyUrl);
+    bot = new Telegraf(state.config.token, agent ? { telegram: { agent } } : undefined);
+
+    // Middleware to hot-reload state on every bot request to stay synced across processes
+    bot.use(async (ctx: any, next: any) => {
+      loadState();
+      return await next();
+    });
+
+    // Retrieve bot details and configure command list (Menu button next to chat box)
+    try {
+      botMe = await bot.telegram.getMe();
+      
+      // Clear global commands for everyone
+      await bot.telegram.setMyCommands([]);
+      
+      // Set commands specifically only in the private chat scopes so they don't show up in groups
+      const adminCommands = [
+        { command: 'start', description: '🏠 شروع و پنل مدیریت' },
+        { command: 'settings', description: '⚙️ تنظیمات ربات' },
+        { command: 'rules', description: '👥 اشخاص و قوانین مانیتورینگ' },
+        { command: 'backup', description: '💾 پشتیبان‌گیری و بازگردانی' },
+        { command: 'add', description: '➕ افزودن دستی کالا' },
+        { command: 'delete', description: '🗑️ حذف دستی کالا' },
+        { command: 'setmsg', description: '📝 تغییر پیام خریدار' },
+        { command: 'help', description: '💡 راهنمای کامل' }
+      ];
+      
+      await bot.telegram.setMyCommands(adminCommands, { scope: { type: 'all_private_chats' } });
+      
+      console.log(`Bot @${botMe.username} is connected.`);
+    } catch (cmdErr) {
+      console.error("Failed to get bot details or set commands menu", cmdErr);
+    }
 
     // Helper to render Settings Keyboard
     const showAdminSettingsKeyboard = async (ctx: any, isEdit = false) => {
@@ -2692,13 +2415,12 @@ async function startBot(): Promise<boolean> {
         saveState();
 
         // Inform admin about newly joined group ID securely in PV
-        const primaryAdminId = getPrimaryAdminId();
-        if (primaryAdminId) {
+        if (state.config.adminId) {
           try {
-            await bot.telegram.sendMessage(primaryAdminId, 
+            await bot.telegram.sendMessage(state.config.adminId, 
               `🔔 *ربات به گروه جدیدی اضافه شد!*\n\n` +
               `👥 نام گروه: *${grpTitle}*\n` +
-              `🆔 آیدی عددی گروه (Group ID): \`\u200E${grpId}\` ${grpUsername ? `\n🔗 یوزرنیم گروه: @${grpUsername}` : ""}\n\n` +
+              `🆔 آیدی عددی گروه (Group ID): \`${grpId}\` ${grpUsername ? `\n🔗 یوزرنیم گروه: @${grpUsername}` : ""}\n\n` +
               `💡 برای اسکن کالاها فقط در این گروه خاص، می‌توانید این آیدی عددی را کپی کرده و در بخش تنظیمات پنل مدیریت ذخیره کنید تا فعال شود.`,
               { parse_mode: 'Markdown' }
             );
@@ -2725,40 +2447,17 @@ async function startBot(): Promise<boolean> {
             const jsonText = await response.text();
             const parsedData = JSON.parse(jsonText);
 
-            const restoringSenderId = String(ctx.from.id || "").trim();
             const result = restoreFromBackupData(parsedData);
             if (!result.success) {
               return ctx.reply("❌ خطا در بازگردانی فایل پشتیبان: " + (result.error || "فرمت فایل نامعتبر است."));
             }
 
-            // Never lock out the admin who just restored this backup from inside Telegram
-            if (restoringSenderId && !isAdmin(ctx)) {
-              const existingAdmins = String(state.config?.adminId || "")
-                .split(/[,;\s\n]+/)
-                .map(s => s.trim())
-                .filter(Boolean);
-              if (!existingAdmins.includes(restoringSenderId)) {
-                state.config.adminId = [restoringSenderId, ...existingAdmins].join(", ");
-                saveState();
-              }
-            }
-
-            // Re-validate any userbot session after backup restore so dead sessions auto-clear
-            let userbotClearedNote = "";
-            if (state.config?.userbotSession && state.config.userbotEnabled !== false) {
-              const hadSession = !!state.config.userbotSession;
-              const okUserbot = await startUserbot().catch(() => false);
-              if (hadSession && !okUserbot && !state.config.userbotSession) {
-                userbotClearedNote = "\n\n⚠️ نشست قبلی سلف‌بات در تلگرام منقضی یا خارج شده بود و به صورت خودکار پاک شد تا بتوانید از پنل وب مجدداً وارد شوید.";
-              }
-            }
-
             let successReport = `🎉 *پشتیبان با موفقیت بازگردانی (Restore) شد!*\n\n`;
-            successReport += `📅 *تاریخ فایل نسخه پشتیبان:* \`\u200E${result.summary.backupTimestamp}\`\n`;
+            successReport += `📅 *تاریخ فایل نسخه پشتیبان:* \`${result.summary.backupTimestamp}\`\n`;
             successReport += `📦 *تعداد اقلام انبار بازیابی‌شده:* *${result.summary.inventoryCount} کالا*\n`;
             successReport += `👥 *تعداد قوانین اشخاص بازیابی‌شده:* *${result.summary.userRulesCount} شخص*\n`;
             successReport += `📋 *سوابق مشتریان بازیابی‌شده:* *${result.summary.customersCount} مورد*\n\n`;
-            successReport += `✅ تمام تنظیمات، قوانین اشخاص و کالاهای انبار با موفقیت روی ربات و سرور اعمال گردید.${userbotClearedNote}`;
+            successReport += `✅ تمام تنظیمات، قوانین اشخاص و کالاهای انبار با موفقیت روی ربات و سرور اعمال گردید.`;
 
             return ctx.reply(successReport, {
               parse_mode: 'Markdown',
@@ -3125,18 +2824,6 @@ async function startBot(): Promise<boolean> {
             );
           }
 
-          // Silently ignore forwarded messages in private chat (e.g., messages forwarded by the userbot to the bot)
-          const isForwardedMsg = Boolean(
-            ctx.message?.forward_origin ||
-            ctx.message?.forward_date ||
-            ctx.message?.forward_from ||
-            ctx.message?.forward_from_chat ||
-            ctx.message?.forward_sender_name
-          );
-          if (isForwardedMsg) {
-            return;
-          }
-
           // If admin types a raw text message that doesn't match our custom menu buttons
           const btnTitles = [
             "✍️ ثبت و ویرایش دستی کالا", "📦 لیست کالاهای موجود", "🔎 جستجوی کالا", "🗑️ حذف دستی کالا",
@@ -3163,284 +2850,259 @@ async function startBot(): Promise<boolean> {
         return;
       }
 
-      // Automatically register group for auto-discovery (non-blocking)
-      if (ctx.chat && (ctx.chat.type === "group" || ctx.chat.type === "supergroup")) {
-        const grpId = String(ctx.chat.id);
-        const grpTitle = ctx.chat.title || "گروه بدون نام";
-        const grpUsername = ctx.chat.username ? String(ctx.chat.username) : "";
+      // Enqueue group processing so sequential messaging works beautifully without rate limits or data races
+      enqueueGroupMessageTask(async () => {
+        // Automatically register group for auto-discovery
+        if (ctx.chat && (ctx.chat.type === "group" || ctx.chat.type === "supergroup")) {
+          const grpId = String(ctx.chat.id);
+          const grpTitle = ctx.chat.title || "گروه بدون نام";
+          const grpUsername = ctx.chat.username ? String(ctx.chat.username) : "";
 
-        if (!state.groups) state.groups = [];
-        const existingGrpIdx = state.groups.findIndex(g => String(g.id) === grpId);
-        const groupInfo = {
-          id: grpId,
-          title: grpTitle,
-          username: grpUsername ? `@${grpUsername}` : undefined,
-          lastActive: new Date().toISOString()
-        };
+          if (!state.groups) state.groups = [];
+          const existingGrpIdx = state.groups.findIndex(g => String(g.id) === grpId);
+          const groupInfo = {
+            id: grpId,
+            title: grpTitle,
+            username: grpUsername ? `@${grpUsername}` : undefined,
+            lastActive: new Date().toISOString()
+          };
 
-        if (existingGrpIdx !== -1) {
-          state.groups[existingGrpIdx] = groupInfo;
-        } else {
-          state.groups.push(groupInfo);
-          saveState();
+          if (existingGrpIdx !== -1) {
+            state.groups[existingGrpIdx] = groupInfo;
+          } else {
+            state.groups.push(groupInfo);
+            saveState();
 
-          const primaryAdminId = getPrimaryAdminId();
-          if (primaryAdminId) {
-            enqueueGroupMessageTask(async () => {
+            // Securing notice to admin on discovering a new group in background
+            if (state.config.adminId) {
               try {
-                await bot?.telegram.sendMessage(primaryAdminId, 
+                await bot.telegram.sendMessage(state.config.adminId, 
                   `🔔 *ربات در گروه جدیدی فعالیت خود را آغاز کرد!*\n\n` +
                   `👥 نام گروه: *${grpTitle}*\n` +
-                  `🆔 آیدی عددی گروه (Group ID): \`\u200E${grpId}\` ${grpUsername ? `\n🔗 یوزرنیم گروه: @${grpUsername}` : ""}\n\n` +
+                  `🆔 آیدی عددی گروه (Group ID): \`${grpId}\` ${grpUsername ? `\n🔗 یوزرنیم گروه: @${grpUsername}` : ""}\n\n` +
                   `💡 برای محدود کردن اسکن کالاها به همین گروه، می‌توانید هم‌اکنون این آیدی را در تنظیمات پنل کپی و ذخیره کنید.`,
                   { parse_mode: 'Markdown' }
                 );
               } catch (err) {
                 console.error("Failed to notify admin on group text detection", err);
               }
-            });
-          }
-        }
-      }
-
-      // Optional Group ID restriction check
-      if (state.config.groupId && state.config.groupId.trim() !== "") {
-        const configGroup = state.config.groupId.trim();
-        const currentChatId = String(ctx.chat.id);
-        const currentChatUsername = ctx.chat.username ? String(ctx.chat.username) : "";
-
-        const isGroupMatch = currentChatId === configGroup || 
-                            (currentChatUsername && (configGroup === `@${currentChatUsername}` || configGroup === currentChatUsername));
-        
-        if (!isGroupMatch) {
-          return; // Ignore updates from other non-registered groups
-        }
-      }
-
-      // Check specific person rules (قوانین اشخاص خاص در ربات معمولی)
-      const senderId = String(ctx.from?.id || "");
-      const senderUsername = ctx.from?.username || "";
-      const senderFullName = ((ctx.from?.first_name || "") + " " + (ctx.from?.last_name || "")).trim();
-      const matchedUserRule = findMatchingUserRule(senderId, senderUsername, state.config.userRules);
-
-      if (matchedUserRule) {
-        if (matchedUserRule.action === "NEVER_NOTIFY") {
-          console.log(`[Bot] Muted/Ignored message from ${senderId} (@${senderUsername}) per rule: ${matchedUserRule.name || matchedUserRule.target}`);
-          return;
-        }
-
-        if (matchedUserRule.action === "ALWAYS_NOTIFY") {
-          console.log(`[Bot] ALWAYS_NOTIFY triggered for ${senderId} (@${senderUsername}) per rule: ${matchedUserRule.name || matchedUserRule.target}`);
-          
-          const foundItems = findMatchingInventoryItems(text, state.inventory, true);
-
-          let vipNotifyMsg = `🌟 <b>اطلاع‌رسانی ویژه: پیام از شخص تحت پایش اختصاصی (VIP)</b>\n\n`;
-          if (matchedUserRule.name) {
-            vipNotifyMsg += `🏷️ <b>عنوان قانون:</b> ${escapeHtml(matchedUserRule.name)}\n`;
-          }
-          vipNotifyMsg += `👥 <b>گروه:</b> ${escapeHtml(ctx.chat.title || "بدون نام")}\n`;
-          vipNotifyMsg += `🆔 <b>آیدی گروه:</b> <code>\u200E${escapeHtml(String(ctx.chat.id))}</code>\n\n`;
-          vipNotifyMsg += `👤 <b>مشخصات فرستنده:</b>\n`;
-          vipNotifyMsg += `🔹 <b>نام:</b> <a href="tg://user?id=${senderId}">${escapeHtml(senderFullName || "ناشناس")}</a>\n`;
-          vipNotifyMsg += `🔹 <b>نام کاربری:</b> ${senderUsername ? `<a href="https://t.me/${escapeHtml(senderUsername)}">@${escapeHtml(senderUsername)}</a>` : "ندارد"}\n`;
-          vipNotifyMsg += `🆔 <b>آیدی عددی:</b> <code>\u200E${escapeHtml(senderId)}</code>\n\n`;
-
-          if (foundItems.length > 0) {
-            vipNotifyMsg += `📦 <b>کالاهای تطبیق‌یافته در انبار:</b>\n\n`;
-            for (const item of foundItems) {
-              if (!state.customers) state.customers = [];
-              state.customers.push({
-                userId: senderId,
-                username: senderUsername || "بدون‌نام",
-                chatId: String(ctx.chat.id),
-                chatTitle: ctx.chat.title || "گروه ناشناس",
-                itemCode: String(item.code),
-                itemName: String(item.name),
-                date: new Date().toISOString()
-              });
-              vipNotifyMsg += `✅ <b>کد:</b> <code>\u200E${escapeHtml(item.code)}</code> | <b>نام:</b> ${escapeHtml(item.name)} | <b>موجودی:</b> <b>${escapeHtml(String(item.stock))}</b>\n`;
             }
-          } else {
-            vipNotifyMsg += `ℹ️ <i>کدهای این پیام در انبار نبود، اما طبق قانون شخص ویژه (VIP) برای شما ارسال شد.</i>\n\n`;
           }
-
-          vipNotifyMsg += `\n📝 <b>متن کامل پیام فرستنده:</b>\n« ${escapeHtml(text)} »`;
-          saveState();
-
-          const targetAdminId = getPrimaryAdminId();
-          const chatIdForFwd = ctx.chat.id;
-          const msgIdForFwd = ctx.message?.message_id;
-          if (targetAdminId) {
-            enqueueGroupMessageTask(async () => {
-              try {
-                await bot?.telegram.sendMessage(targetAdminId, vipNotifyMsg, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
-                if (matchedUserRule.forwardMessage !== false && msgIdForFwd) {
-                  try {
-                    await bot?.telegram.forwardMessage(targetAdminId, chatIdForFwd, msgIdForFwd);
-                  } catch (fe) {
-                    console.warn("Could not forward VIP message to admin", fe);
-                  }
-                }
-              } catch (err) {
-                console.error("Failed to notify admin via bot on VIP rule", err);
-              }
-            });
-          }
-          return;
         }
-      }
 
-      // Fast in-memory purchase intent and inventory check (no 300ms queue sleep on ignored messages!)
-      if (!isPurchaseRequest(text)) {
-        return;
-      }
+        // Optional Group ID restriction check
+        if (state.config.groupId && state.config.groupId.trim() !== "") {
+           const configGroup = state.config.groupId.trim();
+           const currentChatId = String(ctx.chat.id);
+           const currentChatUsername = ctx.chat.username ? String(ctx.chat.username) : "";
 
-      const foundItems = findMatchingInventoryItems(text, state.inventory, true);
-      if (foundItems.length === 0) {
-        return;
-      }
+           const isGroupMatch = currentChatId === configGroup || 
+                               (currentChatUsername && (configGroup === `@${currentChatUsername}` || configGroup === currentChatUsername));
+           
+           if (!isGroupMatch) {
+              return; // Ignore updates from other non-registered groups
+           }
+        }
 
-      const availableItems = foundItems.filter(item => Number(item.stock) > 0);
-      if (availableItems.length === 0) {
-        return;
-      }
+        // Check specific person rules (قوانین اشخاص خاص در ربات معمولی)
+        const senderId = String(ctx.from?.id || "");
+        const senderUsername = ctx.from?.username || "";
+        const senderFullName = ((ctx.from?.first_name || "") + " " + (ctx.from?.last_name || "")).trim();
+        const matchedUserRule = findMatchingUserRule(senderId, senderUsername, state.config.userRules);
 
-      let adminNotifyMsg = `📥 <b>ثبت درخواست خرید جدید در گروه!</b>\n\n`;
-      adminNotifyMsg += `👥 <b>مشخصات گروه:</b> ${escapeHtml(ctx.chat.title || "بدون نام")}\n`;
-      adminNotifyMsg += `🆔 <b>آیدی گروه:</b> <code>\u200E${escapeHtml(String(ctx.chat.id))}</code>\n\n`;
-      adminNotifyMsg += `👤 <b>مشخصات خریدار:</b>\n`;
-      adminNotifyMsg += `🔹 <b>نام:</b> <a href="tg://user?id=${ctx.from.id}">${escapeHtml(senderFullName || "ناشناس")}</a>\n`;
-      adminNotifyMsg += `🔹 <b>نام کاربری:</b> ${senderUsername ? `<a href="https://t.me/${escapeHtml(senderUsername)}">@${escapeHtml(senderUsername)}</a>` : "ندارد"}\n`;
-      adminNotifyMsg += `🆔 <b>آیدی عددی خریدار:</b> <code>\u200E${escapeHtml(senderId)}</code>\n\n`;
-      adminNotifyMsg += `📦 <b>کالاهای اسکن‌شده:</b>\n\n`;
+        if (matchedUserRule) {
+          if (matchedUserRule.action === "NEVER_NOTIFY") {
+            console.log(`[Bot] Muted/Ignored message from ${senderId} (@${senderUsername}) per rule: ${matchedUserRule.name || matchedUserRule.target}`);
+            return;
+          }
 
-      const pmPayloads: Array<{ userId: number | string; text: string }> = [];
-      for (const item of availableItems) {
-        if (!state.customers) state.customers = [];
-        state.customers.push({
-          userId: senderId,
-          username: senderUsername || "بدون‌نام",
-          chatId: String(ctx.chat.id),
-          chatTitle: ctx.chat.title || "گروه ناشناس",
-          itemCode: String(item.code),
-          itemName: String(item.name),
-          date: new Date().toISOString()
+          if (matchedUserRule.action === "ALWAYS_NOTIFY") {
+            console.log(`[Bot] ALWAYS_NOTIFY triggered for ${senderId} (@${senderUsername}) per rule: ${matchedUserRule.name || matchedUserRule.target}`);
+            
+            const normalizedText = normalizePersianArabicNumbers(text);
+            const foundItems = state.inventory.filter((item) => {
+              if (matchCodeInText(normalizedText, item.code)) return true;
+              if (item.name && item.name !== "بدون نام" && matchCodeInText(normalizedText, item.name)) return true;
+              return false;
+            });
+
+            let vipNotifyMsg = `🌟 <b>اطلاع‌رسانی ویژه: پیام از شخص تحت پایش اختصاصی (VIP)!</b>\n\n`;
+            if (matchedUserRule.name) {
+              vipNotifyMsg += `🏷️ <b>عنوان قانون:</b> <code>${escapeHtml(matchedUserRule.name)}</code>\n`;
+            }
+            vipNotifyMsg += `👥 <b>مشخصات گروه:</b> ${escapeHtml(ctx.chat.title || "بدون نام")}\n`;
+            vipNotifyMsg += `🆔 <b>آیدی گروه:</b> <code>${ctx.chat.id}</code>\n\n`;
+            vipNotifyMsg += `👤 <b>مشخصات فرستنده:</b>\n`;
+            vipNotifyMsg += `🔹 نام: <a href="tg://user?id=${senderId}"><b>${escapeHtml(senderFullName || "ناشناس")}</b></a>\n`;
+            vipNotifyMsg += `🔹 نام کاربری: <a href="tg://user?id=${senderId}">${senderUsername ? `@${escapeHtml(senderUsername)}` : "بدون‌یوزرنیم"}</a>\n`;
+            vipNotifyMsg += `🆔 <b>آیدی عددی:</b> <a href="tg://user?id=${senderId}"><code>${senderId}</code></a>\n\n`;
+
+            if (foundItems.length > 0) {
+              vipNotifyMsg += `📦 <b>کالاهای تطبیق‌یافته در انبار:</b>\n\n`;
+              for (const item of foundItems) {
+                if (!state.customers) state.customers = [];
+                state.customers.push({
+                  userId: senderId,
+                  username: senderUsername || "بدون‌نام",
+                  chatId: String(ctx.chat.id),
+                  chatTitle: ctx.chat.title || "گروه ناشناس",
+                  itemCode: String(item.code),
+                  itemName: String(item.name),
+                  date: new Date().toISOString()
+                });
+                vipNotifyMsg += `✅ <b>کد:</b> <code>${escapeHtml(item.code)}</code> | <b>نام:</b> ${escapeHtml(item.name)} | <b>موجودی:</b> <b>${escapeHtml(String(item.stock))}</b>\n`;
+              }
+            } else {
+              vipNotifyMsg += `ℹ️ <i>کدهای پیام در انبار شما نبود، ولی طبق قانون شخص ویژه (Always Notify) برای شما ارسال شد.</i>\n\n`;
+            }
+
+            vipNotifyMsg += `\n📝 <b>متن کامل پیام فرستنده:</b>\n« ${escapeHtml(text)} »\n\n`;
+            saveState();
+
+            try {
+              await bot?.telegram.sendMessage(state.config.adminId, vipNotifyMsg, { parse_mode: 'HTML' });
+              if (matchedUserRule.forwardMessage !== false && ctx.message && ctx.message.message_id) {
+                try {
+                  await bot?.telegram.forwardMessage(state.config.adminId, ctx.chat.id, ctx.message.message_id);
+                } catch (fe) {
+                  console.warn("Could not forward VIP message to admin", fe);
+                }
+              }
+            } catch (err) {
+              console.error("Failed to notify admin via bot on VIP rule", err);
+            }
+            return;
+          }
+        }
+
+        // Secure purchase intent confirmation check
+        if (!isPurchaseRequest(text)) {
+          return; // Ignore
+        }
+
+        const normalizedText = normalizePersianArabicNumbers(text);
+
+        const foundItems = state.inventory.filter((item) => {
+           if (matchCodeInText(normalizedText, item.code)) return true;
+           if (item.name && item.name !== "بدون نام" && matchCodeInText(normalizedText, item.name)) return true;
+           return false;
         });
 
-        adminNotifyMsg += `✅ <b>کد محصول:</b> <code>\u200E${escapeHtml(item.code)}</code>\n`;
-        adminNotifyMsg += `🔸 <b>نام محصول:</b> ${escapeHtml(item.name)}\n`;
-        adminNotifyMsg += `🔢 <b>موجودی در انبار:</b> <b>${escapeHtml(String(item.stock))}</b>\n\n`;
+        if (foundItems.length > 0) {
+          let adminNotifyMsg = `📥 <b>ثبت درخواست خرید جدید در گروه!</b>\n\n`;
+          adminNotifyMsg += `👥 <b>مشخصات گروه:</b> ${escapeHtml(ctx.chat.title || "بدون نام")}\n`;
+          adminNotifyMsg += `🆔 <b>آیدی گروه:</b> <code>${ctx.chat.id}</code>\n\n`;
+          adminNotifyMsg += `👤 <b>مشخصات خریدار:</b>\n`;
+          adminNotifyMsg += `🔹 نام: <a href="tg://user?id=${ctx.from.id}"><b>${escapeHtml((ctx.from.first_name || "") + " " + (ctx.from.last_name || "").trim())}</b></a>\n`;
+          adminNotifyMsg += `🔹 نام کاربری: <a href="tg://user?id=${ctx.from.id}">${ctx.from.username ? `@${escapeHtml(ctx.from.username)}` : "بدون‌یوزرنیم"}</a>\n`;
+          adminNotifyMsg += `🆔 <b>آیدی عددی خریدار:</b> <a href="tg://user?id=${ctx.from.id}"><code>${ctx.from.id}</code></a>\n\n`;
+          adminNotifyMsg += `📦 <b>کالاهای اسکن‌شده:</b> \n\n`;
 
-        if (state.config.disableCustomerPm !== true) {
-          let pmText = state.config.customerMessage && state.config.customerMessage.trim() !== ""
-            ? state.config.customerMessage
-            : `سلام دوست گرامی، درخواست شما برای خرید کالای «<b>{name}</b>» با کد «<b>{code}</b>» با موفقیت ثبت شد.\nمدیریت ربات به زودی برای هماهنگی‌های لازم با شما ارتباط می‌گیرد.🌸`;
-          pmText = pmText.replace(/{code}/g, item.code).replace(/{name}/g, item.name);
-          pmPayloads.push({ userId: ctx.from.id, text: pmText });
-        }
-      }
+          let hasAvailable = false;
+          
+          for (const item of foundItems) {
+            if (Number(item.stock) > 0) {
+              hasAvailable = true;
+              
+              // Add customer request record to local database
+              if (!state.customers) state.customers = [];
+              state.customers.push({
+                 userId: String(ctx.from.id),
+                 username: ctx.from.username || "بدون‌نام",
+                 chatId: String(ctx.chat.id),
+                 chatTitle: ctx.chat.title || "گروه ناشناس",
+                 itemCode: String(item.code),
+                 itemName: String(item.name),
+                 date: new Date().toISOString()
+              });
 
-      saveState();
-      adminNotifyMsg += `📝 <b>متن پیام خریدار:</b>\n« ${escapeHtml(text)} »\n\n`;
+              adminNotifyMsg += `✅ <b>کد محصول:</b> <code>${escapeHtml(item.code)}</code>\n`;
+              adminNotifyMsg += `🔸 <b>نام محصول:</b> ${escapeHtml(item.name)}\n`;
+              adminNotifyMsg += `🔢 <b>موجودی در انبار:</b> <b>${escapeHtml(String(item.stock))}</b>\n\n`;
 
-      const targetAdminId = getPrimaryAdminId();
-      const chatIdForFwd = ctx.chat.id;
-      const msgIdForFwd = ctx.message?.message_id;
+              // Prepare customized private message text to customer
+              let pmText = state.config.customerMessage && state.config.customerMessage.trim() !== ""
+                ? state.config.customerMessage
+                : `سلام دوست گرامی، درخواست شما برای خرید کالای «<b>{name}</b>» با کد «<b>{code}</b>» با موفقیت ثبت شد.\nمدیریت ربات به زودی برای هماهنگی‌های لازم با شما ارتباط می‌گیرد.🌸`;
+              
+              pmText = pmText
+                .replace(/{code}/g, item.code)
+                .replace(/{name}/g, item.name);
 
-      enqueueGroupMessageTask(async () => {
-        for (const pm of pmPayloads) {
-          try {
-            await bot?.telegram.sendMessage(pm.userId, pm.text, { parse_mode: 'HTML' });
-          } catch (pvError: any) {
-            console.warn("Failed to send PM directly to user, completely silent in group per admin preference.", pvError);
-          }
-        }
-        if (targetAdminId) {
-          try {
-            await bot?.telegram.sendMessage(targetAdminId, adminNotifyMsg, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
-            if (msgIdForFwd) {
-              try {
-                await bot?.telegram.forwardMessage(targetAdminId, chatIdForFwd, msgIdForFwd);
-              } catch (fwdErr) {
-                console.warn("Could not forward original message", fwdErr);
+              // Send in private chat with user (PV) unless disabled by admin
+              if (state.config.disableCustomerPm === true) {
+                console.log("Customer PM alerts are disabled, forwarding only to admin");
+              } else {
+                try {
+                  await bot.telegram.sendMessage(ctx.from.id, pmText, { parse_mode: 'HTML' });
+                } catch (pvError: any) {
+                  console.warn("Failed to send PM directly to user, completely silent in group per admin preference.", pvError);
+                }
               }
             }
-          } catch (err) {
-            console.error("Failed to forward requesting message to admin", err);
+          }
+
+          if (hasAvailable) {
+            saveState();
+
+            adminNotifyMsg += `📝 <b>متن پیام خریدار:</b>\n« ${escapeHtml(text)} »\n\n`;
+
+            try {
+              await bot?.telegram.sendMessage(state.config.adminId, adminNotifyMsg, { parse_mode: 'HTML' });
+              
+              // Forward the original triggering message from the group to the admin PV
+              if (ctx.message && ctx.message.message_id) {
+                 try {
+                    await bot?.telegram.forwardMessage(state.config.adminId, ctx.chat.id, ctx.message.message_id);
+                 } catch (fwdErr) {
+                    // Forwarding might fail if the user hid their account or the group restricts forwarding.
+                    console.warn("Could not forward original message", fwdErr);
+                 }
+              }
+            } catch (err) {
+              console.error("Failed to forward requesting message to admin", err);
+            }
           }
         }
       });
     });
 
-    newBot.catch((err: any) => {
-      if (isStoppingBot) return;
+    bot.catch((err: any) => {
       console.error("Bot Error", err);
-      const errMsg = String(err?.message || err || "");
-      if (errMsg.includes("Unauthorized") || errMsg.includes("401")) {
-        console.warn("Fatal unauthorized bot error. Stopping bot permanently...");
-        try { newBot.stop('unauthorized'); } catch(e){}
-        if (bot === newBot) bot = null;
-        state.isRunning = false;
-        saveState();
+      // ONLY set state.isRunning to false on absolute unauthorized failures (invalid token).
+      // Keep state.isRunning to true on conflicts or network issues, allowing the supervisor to recover it nicely.
+      if (err.message && (err.message.includes("Unauthorized") || err.message.includes("401"))) {
+         console.warn("Fatal unauthorized bot log. Stopping bot permanently...");
+         try { bot.stop(); } catch(e){}
+         bot = null;
+         state.isRunning = false;
+         saveState();
       } else {
-        console.warn("Transient or conflict bot connection error detected. Resetting bot instance for supervisor recovery...");
-        try { newBot.stop('transient'); } catch(e){}
-        if (bot === newBot) bot = null;
-        if (state.isRunning) {
-          setTimeout(() => { checkAndRecoverBot().catch(console.error); }, 3500);
-        }
+         console.warn("Transient or conflict bot connection error detected. Resetting bot instance but keeping isRunning=true for supervisor recovery...");
+         try { bot.stop(); } catch(e){}
+         bot = null;
       }
     });
 
-    if (!botMe) {
-      botMe = await newBot.telegram.getMe();
-    }
-    await newBot.telegram.deleteWebhook({ drop_pending_updates: false }).catch(() => {});
-
-    // NOTE: In Telegraf v4, bot.launch() awaits startPolling() indefinitely until bot.stop() is called!
-    // Do NOT await bot.launch() directly or HTTP endpoints (/api/config, /api/bot/start) will hang forever.
-    const launchPromise = newBot.launch({ dropPendingUpdates: false }, () => {
-      console.log(`Bot @${botMe?.username || ''} long polling started.`);
-    }).catch((launchErr: any) => {
-      if (isStoppingBot) return;
-      const errMsg = String(launchErr?.message || launchErr || "");
-      if (errMsg.includes("409") || errMsg.toLowerCase().includes("conflict")) {
-        console.error("⚠️ Bot polling conflict (409): Another instance or process may be polling this same bot token.", launchErr);
-      } else {
-        console.error("Bot polling exited with error:", launchErr);
-      }
-      if (bot === newBot) {
-        try { newBot.stop('launch-error'); } catch (e) {}
-        bot = null;
-      }
-      if (errMsg.includes("401") || errMsg.includes("Unauthorized")) {
-        state.isRunning = false;
-        saveState();
-      } else if (state.isRunning) {
-        setTimeout(() => { checkAndRecoverBot().catch(console.error); }, 4000);
-      }
-    });
-    botLaunchPromise = launchPromise;
-
+    // We use long polling
+    await bot.launch();
     state.isRunning = true;
     saveState();
     console.log("Bot started successfully");
     return true;
   } catch (e: any) {
     console.error("Failed to start bot", e);
+    // Crucial fix: Do NOT set state.isRunning to false on connection/network/polling/conflict errors.
+    // Setting bot to null triggers the supervisor restart.
     bot = null;
     
     // Check if it is a fatal token error (like 401 Unauthorized)
-    if (e?.message && (e.message.includes("401") || e.message.includes("Unauthorized"))) {
+    if (e.message && (e.message.includes("401") || e.message.includes("Unauthorized"))) {
       state.isRunning = false;
       saveState();
     }
     return false;
-  } finally {
-    startBotPromise = null;
   }
-  })();
-  return startBotPromise;
 }
 
 // Reconnection supervisor
@@ -3448,39 +3110,40 @@ let isReconnecting = false;
 let lastUserbotStartAttempt = 0;
 
 async function checkAndRecoverBot() {
-  if (isReconnecting || isStoppingBot) return;
+  if (isReconnecting) return;
   isReconnecting = true;
   try {
     // 1. Recover main Telegraf bot if active but instance is null/stopped
-    if (state.isRunning && !bot && !startBotPromise) {
+    if (state.isRunning && !bot) {
       console.log("🔄 Background Supervisor: Bot was supposed to be running but is inactive. Recovering...");
       await startBot();
     }
     
-    // 2. Recover userbot client if it gets disconnected (rate-limited so we don't fight GramJS autoReconnect)
-    if (state.config.userbotSession && state.config.userbotEnabled !== false && !startUserbotPromise) {
-      const now = Date.now();
+    // 2. Recover userbot client if it gets disconnected or connection drops
+    if (state.config.userbotSession && state.config.userbotEnabled !== false) {
       if (!userbotClient) {
-        if (now - lastUserbotStartAttempt > 45000) {
+        const now = Date.now();
+        if (now - lastUserbotStartAttempt > 60000) {
           console.log("🔄 Background Supervisor: Userbot client is null. Re-initializing...");
           lastUserbotStartAttempt = now;
           await startUserbot();
+        } else {
+          console.log("🔄 Background Supervisor: Userbot is null but rate-limited reconnect wait. Skipping...");
         }
-      } else if (!userbotClient.connected && (now - lastUserbotStartAttempt > 45000)) {
-        lastUserbotStartAttempt = now;
+      } else if (!userbotClient.connected) {
         console.log("🔄 Background Supervisor: Userbot is disconnected. Attempting safe .connect()...");
         try {
+          // Gently call connect() to let GramJS resume its active session
           await userbotClient.connect();
-          if (userbotClient.connected) {
-            await userbotClient.getMe();
-          }
           console.log("🔄 Background Supervisor: Safe .connect() succeeded!");
-        } catch (connErr: any) {
-          if (isUserbotAuthRevokedError(connErr)) {
-            await invalidateDeadUserbotSession(connErr?.errorMessage || connErr?.message || "SESSION_REVOKED");
-          } else {
-            console.error("🔄 Background Supervisor: Safe .connect() failed. Attempting full startUserbot...", connErr);
+        } catch (connErr) {
+          console.error("🔄 Background Supervisor: Safe .connect() failed. Attempting full startUserbot...", connErr);
+          const now = Date.now();
+          if (now - lastUserbotStartAttempt > 60000) {
+            lastUserbotStartAttempt = now;
             await startUserbot();
+          } else {
+            console.log("🔄 Background Supervisor: Skipping startUserbot to prevent connection spamming.");
           }
         }
       }
@@ -3521,14 +3184,13 @@ app.get("/api/cron-keepalive", async (req, res) => {
 });
 
 app.get("/api/state", (req, res) => {
-  loadState(false);
+  loadState(true);
   res.json({
     config: state.config,
     inventory: state.inventory,
     customers: state.customers || [],
     groups: state.groups || [],
     isRunning: state.isRunning,
-    userbotConnected: !!(userbotClient && userbotClient.connected),
   });
 });
 
@@ -3558,10 +3220,6 @@ app.get("/api/download-deploy", (req, res) => {
 
 app.post("/api/config", async (req, res) => {
   loadState(true);
-  const prevToken = state.config.token;
-  const prevProxy = state.config.proxyUrl || "";
-  const prevUserbotSession = state.config.userbotSession || "";
-  const prevUserbotEnabled = state.config.userbotEnabled;
   const currentRules = state.config.userRules || [];
   const reqUserRules = req.body?.userRules;
 
@@ -3585,24 +3243,14 @@ app.post("/api/config", async (req, res) => {
   
   saveState();
   
-  let started = !!bot && state.isRunning;
-  const botNeedsRestart = state.isRunning && (!bot || prevToken !== state.config.token || prevProxy !== (state.config.proxyUrl || ""));
-  if (botNeedsRestart) {
+  let started = false;
+  if (state.isRunning) {
     started = await startBot();
   }
 
-  // Only restart userbot if session, enabled state, or proxy changed, or if enabled and disconnected
-  const userbotChanged =
-    prevUserbotSession !== (state.config.userbotSession || "") ||
-    prevUserbotEnabled !== state.config.userbotEnabled ||
-    prevProxy !== (state.config.proxyUrl || "");
-
+  // Restart userbot if configured
   if (state.config.userbotSession) {
-    if (state.config.userbotEnabled === false) {
-      await stopUserbot().catch(console.error);
-    } else if (userbotChanged || !userbotClient || !userbotClient.connected) {
-      await startUserbot().catch(console.error);
-    }
+    await startUserbot().catch(console.error);
   }
   
   res.json({ success: true, isRunning: started });
@@ -3656,367 +3304,259 @@ app.post("/api/proxy/test", async (req, res) => {
 });
 
 function translateTelegramError(errorStr: string): string {
-  const raw = String(errorStr || "").trim();
-  const upperError = raw.toUpperCase();
-
+  const upperError = String(errorStr).toUpperCase();
+  
   if (upperError.includes("AUTH_USER_CANCEL") || upperError.includes("USER_CANCEL")) {
-    return "ورود تایید نشد. درخواست ورود در تلگرام لغو شد. لطفاً مجدداً دکمه ارسال کد را بزنید.";
+    return "ورود تایید نشد. درخواست ورود در تلگرام توسط شما یا یک دستگاه دیگر لغو (Cancel) شد. لطفا چند لحظه دیگر مجدداً دکمه ارسال کد را لمس نموده و این‌بار درخواست ورود را تایید کنید.";
   }
   if (upperError.includes("PHONE_CODE_EXPIRED")) {
-    return "کد تایید تلگرام منقضی شده است. لطفاً دکمه «بازگشت» را بزنید و دوباره کد جدید درخواست کنید.";
+    return "کد تایید تلگرام منقضی شده است. لطفا مجددا درخواست کد جدید بدهید.";
   }
-  if (upperError.includes("PHONE_CODE_HASH_EMPTY")) {
-    return "کد درخواست‌شده معتبر نیست یا منقضی شده است. لطفاً دکمه «بازگشت» را زده و کد جدید بگیرید.";
-  }
-  if (upperError.includes("PHONE_CODE_INVALID") || upperError.includes("CODE_INVALID") || upperError.includes("PHONE_CODE_EMPTY")) {
-    return "کد تایید وارد شده از نظر تلگرام نادرست است (یا مربوط به درخواست قبلی است). لطفاً آخرین کد ۵ رقمی ارسال‌شده را با دقت وارد کنید.";
+  if (upperError.includes("PHONE_CODE_INVALID") || upperError.includes("CODE_INVALID")) {
+    return "کد تایید تلگرام وارد شده صحیح نمی باشد. لطفا دوباره بررسی نمایید.";
   }
   if (upperError.includes("PASSWORD_HASH_INVALID") || upperError.includes("PASSWORD_INVALID")) {
-    return "رمز عبور دو مرحله‌ای (گذرواژه ابری) نادرست است. لطفاً دوباره وارد کنید.";
+    return "رمز عبور دو مرحله‌ای (2FA) نادرست است.";
   }
-  if (upperError.includes("PHONE_NUMBER_FLOOD")) {
-    return "به دلیل درخواست‌های مکرر کد برای این شماره، تلگرام موقتاً ارسال کد به این شماره را محدود کرده است. لطفاً چند ساعت بعد یا با شماره دیگری امتحان کنید.";
-  }
-  if (upperError.includes("FLOOD_WAIT") || upperError.includes("A WAIT OF") || /\bFLOOD\b/.test(upperError)) {
-    const secMatch = raw.match(/(\d+)\s*seconds/i) || raw.match(/FLOOD_WAIT_(\d+)/i);
-    const secNote = secMatch ? ` (حدود ${secMatch[1]} ثانیه)` : "";
-    return `محدودیت زمانی موقت تلگرام${secNote}. تعداد دفعات تلاش بیش از حد مجاز بوده است. لطفاً کمی صبر کرده و دوباره تلاش کنید.`;
-  }
-  if (upperError.includes("PHONE_NUMBER_BANNED")) {
-    return "این شماره تلفن توسط تلگرام مسدود (Ban) شده است.";
+  if (upperError.includes("FLOOD_WAIT")) {
+    return "محدودیت زمانی موقت تلگرام (Flood Wait). تعداد دفعات تلاش شما بیش از حد مجاز بوده است. لطفا چند دقیقه صبر کرده و سپس اقدام به ورود کنید.";
   }
   if (upperError.includes("PHONE_NUMBER_INVALID")) {
-    return "شماره تلفن وارد شده صحیح نیست یا فرمت آن اشتباه است (مثال صحیح: +989195727274).";
+    return "شماره تلفن وارد شده صحیح نیست یا در سیستم تلگرام به عنوان حساب فعال شناخته نشده است.";
   }
   if (upperError.includes("SESSION_PASSWORD_NEEDED")) {
-    return "رمز دو مرحله‌ای (گذرواژه ابری) برای این حساب تلگرام فعال است. لطفاً آن را وارد کنید.";
-  }
-  if (upperError.includes("API_ID_PUBLISHED_FLOOD")) {
-    return "شناسه پیش‌فرض اتصال سریع موقتاً با محدودیت تلگرام مواجه شده است. لطفاً گزینه «وارد کردن دستی api_id و api_hash» را انتخاب کرده و اطلاعات my.telegram.org خود را وارد کنید.";
-  }
-  if (upperError.includes("SEND_CODE_UNAVAILABLE")) {
-    return "تلگرام امکان ارسال کد از این روش را موقتاً محدود کرده است. لطفاً با روش دستی (api_id شخصی) یا چند دقیقه بعد تلاش کنید.";
+    return "رمز دو مرحله‌ای برای این حساب تلگرام فعال است. لطفا آن را وارد کنید.";
   }
   if (upperError.includes("API_ID_INVALID") || upperError.includes("API_HASH_INVALID") || upperError.includes("API_ID_PUBLISHED_LIMIT")) {
-    return "مشخصات API ID یا API Hash اشتباه است یا به حد لیمیت رسیده است. لطفاً اطلاعات معتبر وارد کنید.";
+    return "مشخصات API ID или API Hash اشتباه است یا به حد لیمیت رسیده است. از بای‌پس پیش‌فرض یا اطلاعات معتبر استفاده کنید.";
   }
-  if (upperError.includes("EMAIL_NOT_ALLOWED") || upperError.includes("EMAIL_HASH_EXPIRED")) {
-    return "تایید ایمیل برای این شماره مجاز نیست یا منقضی شده است. لطفاً مجدداً کد درخواست کنید.";
-  }
-  if (
-    upperError.includes("CANNOT SEND REQUESTS WHILE DISCONNECTED") ||
-    upperError.includes("NOT CONNECTED") ||
-    upperError.includes("ECONNREFUSED") ||
-    upperError.includes("ETIMEDOUT") ||
-    upperError.includes("TIMEOUT") ||
-    upperError.includes("CONNECTION CLOSED")
-  ) {
-    return "اتصال به سرورهای تلگرام برقرار نشد یا قطع شد. در صورت استفاده از پروکسی آدرس پروکسی را بررسی کنید، یا بدون پروکسی امتحان نمایید.";
-  }
-
-  return raw || "خطای نامشخص در احراز هویت تلگرام.";
+  
+  return errorStr || "خطای نامشخص در احراز هویت تلگرام.";
 }
 
-function normalizePhoneNumber(phone: string): string {
-  let clean = normalizePersianArabicNumbers(String(phone || "")).replace(/[\s\-()]+/g, "").trim();
-  if (/^09\d{9}$/.test(clean)) {
-    clean = "+98" + clean.slice(1);
-  } else if (/^98\d{10}$/.test(clean)) {
-    clean = "+" + clean;
-  }
-  return clean;
-}
-
-interface PendingUserbotAuth {
-  client: TelegramClient | null;
+const pendingUserbots = new Map<string, {
+  client: any;
   apiId: number;
   apiHash: string;
-  phoneCodeHash: string;
-  tempSession: string;
-  useObfuscated: boolean;
-  awaitingPassword: boolean;
+  codePromise: Promise<string>;
+  resolveCode?: (code: string) => void;
+  passwordPromise: Promise<string>;
+  resolvePassword?: (pass: string) => void;
+  status: "pending_code" | "pending_password" | "success" | "error";
+  error?: string;
+  requiresPassword?: boolean;
   sentCodeType?: string;
   emailPattern?: string;
   codeLength?: number;
-  createdAt: number;
-}
+}>();
 
-const pendingUserbots = new Map<string, PendingUserbotAuth>();
-
-function resolveApiCredentials(apiId: any, apiHash: any): { finalApiId: number; finalApiHash: string } {
-  const cleanApiIdStr = normalizePersianArabicNumbers(String(apiId || "")).trim();
-  const finalApiId = cleanApiIdStr && !isNaN(Number(cleanApiIdStr)) && Number(cleanApiIdStr) > 0 ? Number(cleanApiIdStr) : 2040;
-  const finalApiHash = apiHash && String(apiHash).trim() ? String(apiHash).trim() : "b18441a1ff607e10a989891a5462e627";
-  return { finalApiId, finalApiHash };
-}
-
-// 1. Send authentication code (direct MTProto Api.auth.SendCode with transport fallback & zero silent flood sleep)
+// 1. Send authentication code
 app.post("/api/userbot/send-code", async (req, res) => {
-  const { apiId, apiHash, phoneNumber } = req.body || {};
+  const { apiId, apiHash, phoneNumber } = req.body;
   if (!phoneNumber) {
     res.status(400).json({ error: "شماره تلفن الزامی است." });
     return;
   }
 
-  const { finalApiId, finalApiHash } = resolveApiCredentials(apiId, apiHash);
-  const cleanPhone = normalizePhoneNumber(String(phoneNumber));
-  let client: TelegramClient | null = null;
+  // Fallback to official Telegram Desktop credentials if not provided
+  // This bypasses errors/blocks on my.telegram.org for the user
+  const finalApiId = apiId ? Number(apiId) : 2040;
+  const finalApiHash = apiHash ? String(apiHash).trim() : "b18441a1ff607e10a989891a5462e627";
+
+  const cleanPhone = String(phoneNumber).trim();
 
   try {
-    if (!state.config.userbotSession) {
-      await stopUserbot();
-    }
-
     const existing = pendingUserbots.get(cleanPhone);
     if (existing) {
-      await destroyTelegramClientSafely(existing.client);
-      pendingUserbots.delete(cleanPhone);
+      try { await existing.client.disconnect(); } catch (e) {}
     }
 
     const proxyConfig = getGramJsProxyConfig(state.config.proxyUrl);
-    const connected = await connectGramJsClientWithFallback("", finalApiId, finalApiHash, {
-      proxyConfig,
-      forAuth: true,
-      preferredObfuscated: true,
-    });
-    client = connected.client;
-    const useObfuscated = connected.useObfuscated;
-
-    const invokeSendCode = async () => {
-      return await Promise.race([
-        client!.invoke(
-          new Api.auth.SendCode({
-            phoneNumber: cleanPhone,
-            apiId: finalApiId,
-            apiHash: finalApiHash,
-            settings: new Api.CodeSettings({}),
-          })
-        ),
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("مهلت زمانی دریافت پاسخ ارسال کد از تلگرام (۲۵ ثانیه) به پایان رسید.")), 25000)
-        )
-      ]);
-    };
-
-    let sendResult: any;
-    try {
-      sendResult = await invokeSendCode();
-    } catch (sendErr: any) {
-      const errCode = String(sendErr?.errorMessage || sendErr?.message || "");
-      if (errCode.includes("AUTH_RESTART")) {
-        sendResult = await invokeSendCode();
-      } else {
-        throw sendErr;
+    const client = new TelegramClient(
+      new StringSession(""),
+      finalApiId,
+      finalApiHash,
+      { 
+        connectionRetries: 5,
+        ...(proxyConfig ? { proxy: proxyConfig } : {})
       }
-    }
+    );
 
-    if (sendResult instanceof Api.auth.SentCodeSuccess) {
-      const sessionString = (client.session as any).save() as string;
-      state.config.userbotApiId = String(finalApiId);
-      state.config.userbotApiHash = finalApiHash;
-      state.config.userbotSession = sessionString;
-      state.config.userbotEnabled = true;
-      saveState();
-      await destroyTelegramClientSafely(client);
-      await new Promise(resolve => setTimeout(resolve, 350));
-      await startUserbot().catch(console.error);
-      res.json({ success: true, alreadyAuthorized: true, message: "ربات کاربر با موفقیت متصل و فعال شد!" });
-      return;
-    }
+    await client.connect();
 
-    if (!sendResult || !sendResult.phoneCodeHash) {
-      throw new Error("پاسخ معتبری از تلگرام برای ارسال کد دریافت نشد.");
-    }
+    let resolveCode: ((code: string) => void) | undefined;
+    const codePromise = new Promise<string>((resolve) => {
+      resolveCode = resolve;
+    });
 
-    const tempSession = (client.session as any).save() as string;
-    const sentCodeType = sendResult.type?.className;
-    const emailPattern = sendResult.type?.emailPattern;
-    const codeLength = sendResult.type?.length;
+    let resolvePassword: ((pass: string) => void) | undefined;
+    const passwordPromise = new Promise<string>((resolve) => {
+      resolvePassword = resolve;
+    });
 
-    pendingUserbots.set(cleanPhone, {
+    const pendingSession: {
+      client: any;
+      apiId: number;
+      apiHash: string;
+      codePromise: Promise<string>;
+      resolveCode?: (code: string) => void;
+      passwordPromise: Promise<string>;
+      resolvePassword?: (pass: string) => void;
+      status: "pending_code" | "pending_password" | "success" | "error";
+      error?: string;
+      requiresPassword?: boolean;
+      sentCodeType?: string;
+      emailPattern?: string;
+      codeLength?: number;
+    } = {
       client,
       apiId: finalApiId,
       apiHash: finalApiHash,
-      phoneCodeHash: sendResult.phoneCodeHash,
-      tempSession,
-      useObfuscated,
-      awaitingPassword: false,
-      sentCodeType,
-      emailPattern,
-      codeLength,
-      createdAt: Date.now(),
+      codePromise,
+      resolveCode,
+      passwordPromise,
+      resolvePassword,
+      status: "pending_code",
+      requiresPassword: false,
+      error: undefined,
+      sentCodeType: undefined,
+      emailPattern: undefined,
+      codeLength: undefined
+    };
+
+    // Capture the type of verification code (SMS, App, or Email)
+    const originalInvoke = client.invoke.bind(client);
+    client.invoke = async (request: any, ...args: any[]) => {
+      const result = await originalInvoke(request, ...args);
+      if (result && result.className === "auth.SentCode") {
+        console.log("Captured Telegram SentCode Response:", JSON.stringify({
+          className: result.className,
+          type: result.type?.className,
+          emailPattern: result.type?.emailPattern,
+          length: result.type?.length
+        }));
+        pendingSession.sentCodeType = result.type?.className;
+        pendingSession.emailPattern = result.type?.emailPattern;
+        pendingSession.codeLength = result.type?.length;
+      }
+      return result;
+    };
+
+    pendingUserbots.set(cleanPhone, pendingSession);
+
+    // Call high-level signInUser, which triggers sendCode and then waits on our callbacks
+    client.signInUser(
+      { apiId: finalApiId, apiHash: finalApiHash },
+      {
+        phoneNumber: cleanPhone,
+        phoneCode: async () => {
+          return await codePromise;
+        },
+        password: async () => {
+          pendingSession.requiresPassword = true;
+          pendingSession.status = "pending_password";
+          return await passwordPromise;
+        },
+        onError: async (err: Error) => {
+          console.error("Userbot authenticating error callback:", err);
+          pendingSession.status = "error";
+          pendingSession.error = err.message;
+          return true; // Stop authorization
+        }
+      }
+    ).then((user) => {
+      console.log("signInUser success");
+      pendingSession.status = "success";
+    }).catch((err: any) => {
+      console.error("signInUser background catch:", err);
+      pendingSession.status = "error";
+      pendingSession.error = err.message || String(err);
     });
 
-    console.log(`[Userbot] SendCode success for ${cleanPhone} via ${useObfuscated ? "TCPObfuscated" : "TCPFull"} (type=${sentCodeType || "unknown"}, dc=${client.session?.dcId})`);
+    // Wait a brief moment to ensure client.sendCode has been executed inside client.signInUser
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+
+    if (pendingSession.status === "error") {
+      const friendlyError = translateTelegramError(pendingSession.error || "خطا در تنظیم و ارسال کد تایید با سرور تلگرام.");
+      res.status(400).json({ error: friendlyError });
+      try { await client.disconnect(); } catch (e) {}
+      pendingUserbots.delete(cleanPhone);
+      return;
+    }
 
     res.json({
       success: true,
       message: "کد تایید با موفقیت ارسال شد.",
-      sentCodeType,
-      emailPattern,
-      codeLength,
-      phoneCodeHash: sendResult.phoneCodeHash,
-      tempSession,
-      normalizedPhone: cleanPhone,
+      sentCodeType: pendingSession.sentCodeType,
+      emailPattern: pendingSession.emailPattern,
+      codeLength: pendingSession.codeLength
     });
   } catch (err: any) {
-    console.error("Failed to setup userbot code send:", err);
-    await destroyTelegramClientSafely(client);
-    pendingUserbots.delete(cleanPhone);
-    const errText = `${err?.errorMessage || ""} ${err?.message || ""} ${String(err || "")}`.trim();
-    const friendlyError = translateTelegramError(errText);
-    res.status(400).json({ error: friendlyError });
+    console.error("Failed to setup userbot code send", err);
+    const friendlyError = translateTelegramError(err.message || String(err));
+    res.status(500).json({ error: friendlyError });
   }
 });
 
-// 2. Verify authentication code (and optional 2FA password)
+// 2. Verify authentication code
 app.post("/api/userbot/verify-code", async (req, res) => {
-  const {
-    phoneNumber,
-    code,
-    password,
-    phoneCodeHash: fallbackPhoneCodeHash,
-    tempSession: fallbackTempSession,
-    apiId: fallbackApiId,
-    apiHash: fallbackApiHash,
-  } = req.body || {};
-
-  const cleanPhone = normalizePhoneNumber(String(phoneNumber || ""));
-  const cleanCode = normalizePersianArabicNumbers(String(code || "")).replace(/[\s\-_]+/g, "").trim();
-  const cleanPassword = String(password || "").trim();
-
-  let sessionData = pendingUserbots.get(cleanPhone);
-  if (!sessionData && cleanPhone && fallbackPhoneCodeHash && fallbackTempSession) {
-    const { finalApiId, finalApiHash } = resolveApiCredentials(fallbackApiId, fallbackApiHash);
-    sessionData = {
-      client: null,
-      apiId: finalApiId,
-      apiHash: finalApiHash,
-      phoneCodeHash: String(fallbackPhoneCodeHash),
-      tempSession: String(fallbackTempSession),
-      useObfuscated: true,
-      awaitingPassword: false,
-      createdAt: Date.now(),
-    };
-    pendingUserbots.set(cleanPhone, sessionData);
-    console.log(`[Userbot] Reconstructed pending auth session for ${cleanPhone} from client fallback token.`);
-  }
-
-  if (!sessionData) {
-    res.status(400).json({ error: "جلسه منقضی شده یا یافت نشد. لطفاً دکمه بازگشت را زده و کد تایید را مجدداً درخواست کنید." });
-    return;
-  }
-
-  if (!cleanPhone || (!cleanCode && !sessionData.awaitingPassword)) {
+  const { phoneNumber, code, password } = req.body;
+  if (!phoneNumber || !code) {
     res.status(400).json({ error: "شماره تلفن و کد تایید الزامی هستند." });
     return;
   }
 
-  const ensureAuthClient = async (forceRebuild = false): Promise<TelegramClient> => {
-    const existing = sessionData!.client as any;
-    const isExistingHealthy =
-      !forceRebuild &&
-      existing &&
-      existing.connected &&
-      !existing._sender?.isReconnecting &&
-      !existing._sender?.userDisconnected;
+  const cleanPhone = String(phoneNumber).trim();
+  const sessionData = pendingUserbots.get(cleanPhone);
 
-    if (isExistingHealthy) {
-      existing.floodSleepThreshold = 0;
-      return existing;
-    }
-
-    if (sessionData!.client) {
-      await destroyTelegramClientSafely(sessionData!.client);
-      sessionData!.client = null;
-    }
-
-    const proxyConfig = getGramJsProxyConfig(state.config.proxyUrl);
-    const reconnected = await connectGramJsClientWithFallback(
-      sessionData!.tempSession,
-      sessionData!.apiId,
-      sessionData!.apiHash,
-      {
-        proxyConfig,
-        forAuth: true,
-        preferredObfuscated: sessionData!.useObfuscated,
-      }
-    );
-    sessionData!.client = reconnected.client;
-    sessionData!.useObfuscated = reconnected.useObfuscated;
-    return reconnected.client;
-  };
+  if (!sessionData) {
+    res.status(400).json({ error: "جلسه منقضی شده یا یافت نشد. لطفا کد تایید را مجدداً درخواست کنید." });
+    return;
+  }
 
   try {
-    let client = await ensureAuthClient(false);
+    // 1. Resolve code promise to unblock client.signInUser
+    if (sessionData.resolveCode) {
+      sessionData.resolveCode(String(code).trim());
+    }
 
-    if (!sessionData.awaitingPassword) {
-      const performSignIn = async (activeClient: TelegramClient) => {
-        return await Promise.race([
-          activeClient.invoke(
-            new Api.auth.SignIn({
-              phoneNumber: cleanPhone,
-              phoneCodeHash: sessionData!.phoneCodeHash,
-              phoneCode: cleanCode,
-            })
-          ),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error("مهلت زمانی تایید کد از تلگرام (۲۰ ثانیه) به پایان رسید.")), 20000)
-          )
-        ]);
-      };
+    // 2. Wait for status to change from "pending_code" (e.g. to "pending_password", "success", or "error")
+    let checks = 0;
+    while (sessionData.status === "pending_code" && checks < 40) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      checks++;
+    }
 
-      try {
-        let signInResult: any;
-        try {
-          signInResult = await performSignIn(client);
-        } catch (firstErr: any) {
-          const msg = `${firstErr?.errorMessage || ""} ${firstErr?.message || ""}`.toUpperCase();
-          if (
-            msg.includes("DISCONNECTED") ||
-            msg.includes("NOT CONNECTED") ||
-            msg.includes("CONNECTION CLOSED")
-          ) {
-            console.warn("[Userbot] SignIn socket dropped; rebuilding clean connection from tempSession and retrying...");
-            client = await ensureAuthClient(true);
-            signInResult = await performSignIn(client);
-          } else {
-            throw firstErr;
-          }
-        }
+    // 3. See if we require password (2FA) and password was not provided yet
+    if (sessionData.status === "pending_password" && !password) {
+      sessionData.requiresPassword = true;
+      res.json({ success: false, requiresPassword: true, message: "رمز عبور دو مرحله‌ای (2FA) الزامی است." });
+      return;
+    }
 
-        if (signInResult instanceof Api.auth.AuthorizationSignUpRequired) {
-          throw new Error("این شماره تلفن هنوز در تلگرام ثبت‌نام نشده است.");
-        }
-      } catch (signErr: any) {
-        const errText = `${signErr?.errorMessage || ""} ${signErr?.message || ""}`.toUpperCase();
-        if (errText.includes("SESSION_PASSWORD_NEEDED")) {
-          sessionData.awaitingPassword = true;
-          try {
-            sessionData.tempSession = (client.session as any).save() as string;
-          } catch {}
-          if (!cleanPassword) {
-            res.json({ success: false, requiresPassword: true, message: "رمز عبور دو مرحله‌ای (2FA) الزامی است." });
-            return;
-          }
-        } else {
-          throw signErr;
-        }
+    // 4. If password provided, resolve passwordPromise
+    if (sessionData.status === "pending_password" && password && sessionData.resolvePassword) {
+      sessionData.resolvePassword(String(password).trim());
+      // Wait for status to change from pending_password to success or error
+      let passChecks = 0;
+      while (sessionData.status === "pending_password" && passChecks < 40) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        passChecks++;
       }
     }
 
-    if (sessionData.awaitingPassword) {
-      if (!cleanPassword) {
-        res.json({ success: false, requiresPassword: true, message: "رمز عبور دو مرحله‌ای (2FA) الزامی است." });
-        return;
-      }
-      client = await ensureAuthClient(false);
-      const passwordSrpResult = await client.invoke(new Api.account.GetPassword());
-      const passwordSrpCheck = await telegramPassword.computeCheck(passwordSrpResult, cleanPassword);
-      await client.invoke(new Api.auth.CheckPassword({ password: passwordSrpCheck }));
+    // 5. If we faced an error
+    if (sessionData.status === "error") {
+      throw new Error(sessionData.error || "خطای تایید هویت در سمت تلگرام.");
     }
 
+    if (sessionData.status !== "success") {
+      throw new Error("پاسخی از سرور تلگرام دریافت نشد یا تایید هویت هنوز کامل نشده است. لطفاً دوباره تلاش کنید.");
+    }
+
+    const { client } = sessionData;
     const sessionString = (client.session as any).save() as string;
+
     state.config.userbotApiId = String(sessionData.apiId);
     state.config.userbotApiHash = sessionData.apiHash;
     state.config.userbotSession = sessionString;
@@ -4024,30 +3564,20 @@ app.post("/api/userbot/verify-code", async (req, res) => {
 
     saveState();
     pendingUserbots.delete(cleanPhone);
-    await destroyTelegramClientSafely(client);
 
-    // Brief pause so Telegram finishes tearing down the auth socket before persistent listener connects
-    await new Promise(resolve => setTimeout(resolve, 400));
     await startUserbot().catch(console.error);
+
     res.json({ success: true, message: "ربات کاربر با موفقیت متصل و فعال شد!" });
   } catch (err: any) {
-    console.error("Failed to verify userbot code:", err);
-    const errText = `${err?.errorMessage || ""} ${err?.message || ""} ${String(err || "")}`.trim();
-    const upperErr = errText.toUpperCase();
-    const friendlyError = translateTelegramError(errText);
-
-    const isTerminalAuthError =
-      upperErr.includes("PHONE_CODE_EXPIRED") ||
-      upperErr.includes("PHONE_CODE_HASH_EMPTY") ||
-      upperErr.includes("AUTH_USER_CANCEL") ||
-      upperErr.includes("ثبت‌نام نشده");
-
-    if (isTerminalAuthError) {
-      await destroyTelegramClientSafely(sessionData?.client);
-      pendingUserbots.delete(cleanPhone);
-    }
-
-    res.status(400).json({ error: friendlyError, requiresPassword: sessionData?.awaitingPassword || false });
+    console.error("Failed to verify userbot code", err);
+    try {
+      if (sessionData && sessionData.client) {
+        await sessionData.client.disconnect();
+      }
+    } catch (e) {}
+    pendingUserbots.delete(cleanPhone);
+    const friendlyError = translateTelegramError(err.message || String(err));
+    res.status(500).json({ error: friendlyError });
   }
 });
 
@@ -4055,13 +3585,6 @@ app.post("/api/userbot/verify-code", async (req, res) => {
 app.post("/api/userbot/logout", async (req, res) => {
   try {
     await stopUserbot();
-    for (const [, pending] of pendingUserbots) {
-      await destroyTelegramClientSafely(pending.client);
-    }
-    pendingUserbots.clear();
-    userbotChatCache.clear();
-    userbotSenderCache.clear();
-    cachedDialogsResult = null;
 
     state.config.userbotApiId = undefined;
     state.config.userbotApiHash = undefined;
@@ -4076,26 +3599,28 @@ app.post("/api/userbot/logout", async (req, res) => {
   }
 });
 
-let cachedDialogsResult: { groups: any[]; cachedAt: number } | null = null;
-const DIALOGS_CACHE_TTL_MS = 60 * 1000;
+let cachedUserbotDialogs: { groups: any[]; timestamp: number } | null = null;
+const DIALOG_CACHE_TTL = 5 * 60 * 1000; // 5 minutes cache
 
-// 4. List userbot groups/dialogs
+// 4. List userbot groups/dialogs (Cached to protect against Telegram rate-limits)
 app.get("/api/userbot/dialogs", async (req, res) => {
-  const forceRefresh = req.query?.refresh === "1" || req.query?.refresh === "true";
-  if (!forceRefresh && cachedDialogsResult && (Date.now() - cachedDialogsResult.cachedAt < DIALOGS_CACHE_TTL_MS)) {
-    return res.json({ success: true, groups: cachedDialogsResult.groups });
+  const isForce = req.query.force === 'true';
+
+  // Return cached dialogs if available and not forced
+  if (!isForce && cachedUserbotDialogs && (Date.now() - cachedUserbotDialogs.timestamp < DIALOG_CACHE_TTL)) {
+    res.json({ success: true, groups: cachedUserbotDialogs.groups, cached: true });
+    return;
   }
 
   if (!userbotClient) {
     if (state.config.userbotSession && state.config.userbotApiId && state.config.userbotApiHash) {
       console.log("Userbot client is null but session exists. Attempting to start userbot...");
-      const started = await startUserbot().catch(() => false);
-      if (!started) {
-        if (!state.config.userbotSession) {
-          res.status(401).json({
-            sessionExpired: true,
-            error: "نشست قبلی ربات کاربر در تلگرام منقضی یا خارج شده است. لطفاً مجدداً شماره تلفن خود را وارد کرده و تایید کنید."
-          });
+      try {
+        await startUserbot();
+      } catch (e) {
+        // Return cache fallback if starting failed but we have cache
+        if (cachedUserbotDialogs) {
+          res.json({ success: true, groups: cachedUserbotDialogs.groups, cached: true });
           return;
         }
         res.status(400).json({ error: "ربات کاربر متصل نیست و تلاش برای راه‌اندازی خودکار با خطا مواجه شد." });
@@ -4151,24 +3676,27 @@ app.get("/api/userbot/dialogs", async (req, res) => {
       }
     }
     
-    cachedDialogsResult = { groups, cachedAt: Date.now() };
+    cachedUserbotDialogs = {
+      groups,
+      timestamp: Date.now()
+    };
+
     res.json({ success: true, groups });
   } catch (err: any) {
     console.error("Failed to fetch userbot dialogs", err);
-    if (isUserbotAuthRevokedError(err)) {
-      await invalidateDeadUserbotSession(err?.errorMessage || err?.message || "DIALOGS_AUTH_REVOKED");
-      return res.status(401).json({
-        sessionExpired: true,
-        error: "نشست قبلی ربات کاربر در تلگرام منقضی یا خارج شده است. لطفاً مجدداً شماره تلفن خود را وارد کرده و تایید کنید."
-      });
+    if (cachedUserbotDialogs) {
+      res.json({ success: true, groups: cachedUserbotDialogs.groups, cached: true });
+      return;
     }
     res.status(500).json({ error: err.message || "خطا در دریافت لیست گروه‌ها از تلگرام." });
   }
 });
 
-app.post("/api/bot/stop", async (req, res) => {
+app.post("/api/bot/stop", (req, res) => {
   loadState(true);
-  await stopBotCleanly('manual-stop');
+  if (bot) {
+    try { bot.stop(); } catch(e) {}
+  }
   state.isRunning = false;
   saveState();
   res.json({ success: true, isRunning: false });
@@ -4234,51 +3762,6 @@ app.get("/api/backup/download-json", (req, res) => {
   }
 });
 
-// JSON Backup Restore from Web Panel
-app.post("/api/backup/restore-json", async (req, res) => {
-  try {
-    const prevToken = state.config?.token || "";
-    const prevProxy = state.config?.proxyUrl || "";
-    const prevUserbotSession = state.config?.userbotSession || "";
-    const prevUserbotEnabled = state.config?.userbotEnabled;
-
-    const result = restoreFromBackupData(req.body);
-    if (!result.success) {
-      return res.status(400).json({ success: false, error: result.error || "فرمت فایل پشتیبان نامعتبر است." });
-    }
-
-    const tokenChanged = prevToken !== (state.config?.token || "");
-    const proxyChanged = prevProxy !== (state.config?.proxyUrl || "");
-    const userbotChanged =
-      prevUserbotSession !== (state.config?.userbotSession || "") ||
-      prevUserbotEnabled !== state.config?.userbotEnabled ||
-      proxyChanged;
-
-    if (state.isRunning && state.config?.token && state.config?.adminId) {
-      if (!bot || tokenChanged || proxyChanged) {
-        await startBot().catch(console.error);
-      }
-    }
-    let userbotSessionCleared = false;
-    if (state.config?.userbotSession) {
-      if (state.config.userbotEnabled === false) {
-        await stopUserbot().catch(console.error);
-      } else if (userbotChanged || !userbotClient || !userbotClient.connected) {
-        const hadSession = !!state.config.userbotSession;
-        await startUserbot().catch(console.error);
-        if (hadSession && !state.config.userbotSession) {
-          userbotSessionCleared = true;
-        }
-      }
-    }
-
-    return res.json({ success: true, summary: result.summary, userbotSessionCleared });
-  } catch (err: any) {
-    console.error("Failed to restore JSON backup from web:", err);
-    return res.status(500).json({ success: false, error: "خطا در بازگردانی فایل پشتیبان: " + (err?.message || String(err)) });
-  }
-});
-
 // System Health Endpoint
 app.get("/api/health", (req, res) => {
   res.json({
@@ -4292,7 +3775,7 @@ app.get("/api/health", (req, res) => {
 
 // Git Status & System Diagnostics
 app.get("/api/system/git-status", (req, res) => {
-  const envRepo = process.env.GITHUB_REPO_URL || "https://github.com/meh732/dastyarnew2.git";
+  const envRepo = process.env.GITHUB_REPO_URL || "https://github.com/meh732/-.git";
   let remoteUrl = envRepo;
   let branch = "main";
   let commitHash = "";
@@ -4444,25 +3927,14 @@ app.post("/api/system/git-update", (req, res) => {
       addLog(`نکته بیلد: ${buildErr.message}`);
     }
 
-    addLog("🎉 فرآیند بروزرسانی کامل شد. سرویس در حال راه‌اندازی مجدد با نسخه جدید است...");
+    addLog("🎉 فرآیند بروزرسانی کامل شد. تنظیمات اعمال گردیدند.");
 
     res.json({
       success: true,
-      message: "بروزرسانی از گیت‌هاب با موفقیت انجام شد! سرویس در حال راه‌اندازی مجدد است...",
+      message: "بروزرسانی از گیت‌هاب با موفقیت انجام شد!",
       logs,
       updatedAt: new Date().toISOString()
     });
-
-    // If running under systemd on Linux, restart the service 800ms after sending the HTTP response so dist/server.cjs reloads in memory
-    if (process.platform === "linux" && process.env.NODE_ENV === "production") {
-      setTimeout(() => {
-        try {
-          execSync("systemctl restart inventory-bot", { stdio: "ignore" });
-        } catch {
-          process.exit(0); // systemd Restart=always will respawn the process with the new bundle
-        }
-      }, 800);
-    }
   } catch (err: any) {
     addLog(`❌ خطا در بروزرسانی: ${err.message}`);
     res.status(500).json({
@@ -4480,8 +3952,12 @@ app.post("/api/system/service-action", async (req, res) => {
     if (action === "restart") {
       console.log("[Service Action] Restarting Bot and Userbot...");
       loadState(true);
-      await stopBotCleanly('restart');
-      await stopUserbot();
+      if (bot) {
+        try { bot.stop(); } catch (e) {}
+      }
+      if (userbotClient) {
+        try { await userbotClient.disconnect(); } catch (e) {}
+      }
 
       state.isRunning = true;
       saveState();
@@ -4495,8 +3971,12 @@ app.post("/api/system/service-action", async (req, res) => {
     } else if (action === "stop") {
       console.log("[Service Action] Stopping services...");
       loadState(true);
-      await stopBotCleanly('manual-stop');
-      await stopUserbot();
+      if (bot) {
+        try { bot.stop(); } catch (e) {}
+      }
+      if (userbotClient) {
+        try { await userbotClient.disconnect(); } catch (e) {}
+      }
       state.isRunning = false;
       saveState();
       res.json({ success: true, message: "سرویس‌های ربات متوقف شدند." });
@@ -4610,28 +4090,14 @@ async function startServer() {
 
   if (typeof PORT === "string" && (PORT.startsWith("/") || PORT.startsWith("\\") || !/^\d+$/.test(PORT))) {
     // Unix domain socket for cPanel / Phusion Passenger (or named socket)
-    const server = app.listen(PORT, () => {
+    app.listen(PORT, () => {
       console.log(`Server running on Unix socket: ${PORT}`);
-    });
-    server.on("error", (err: any) => {
-      if (err?.code === "EADDRINUSE") {
-        console.error(`Socket ${PORT} is already in use. Exiting to prevent duplicate process conflict.`);
-        process.exit(1);
-      }
-      console.error("HTTP Server error:", err);
     });
   } else {
     // Standard TCP port
     const numericPort = Number(PORT) || 3000;
-    const server = app.listen(numericPort, "0.0.0.0", () => {
+    app.listen(numericPort, "0.0.0.0", () => {
       console.log(`Server running on http://localhost:${numericPort}`);
-    });
-    server.on("error", (err: any) => {
-      if (err?.code === "EADDRINUSE") {
-        console.error(`Port ${numericPort} is already in use. Exiting to prevent duplicate bot/userbot conflict.`);
-        process.exit(1);
-      }
-      console.error("HTTP Server error:", err);
     });
   }
 }
