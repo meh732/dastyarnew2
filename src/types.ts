@@ -55,6 +55,7 @@ export interface AppState {
   customers: CustomerRequest[];
   isRunning: boolean;
   groups?: DetectedGroup[];
+  userbotConnected?: boolean;
 }
 
 export interface FullBackupData {
