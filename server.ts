@@ -505,18 +505,6 @@ function loadState(force = false) {
   }
 
   let loadedSuccessfully = false;
-  let targetFile = DATA_FILE;
-
-  // Try to find any existing file
-  if (!fs.existsSync(targetFile)) {
-    if (fs.existsSync(BACKUP_FILE)) {
-      targetFile = BACKUP_FILE;
-    } else if (fs.existsSync(OLD_DATA_FILE)) {
-      targetFile = OLD_DATA_FILE;
-    } else if (fs.existsSync(WORKSPACE_DATA_FILE)) {
-      targetFile = WORKSPACE_DATA_FILE;
-    }
-  }
 
   const tryLoadFromFile = (filePath: string): boolean => {
     try {
@@ -570,21 +558,34 @@ function loadState(force = false) {
     return false;
   };
 
-  // 1. Try primary file
-  loadedSuccessfully = tryLoadFromFile(DATA_FILE);
+  const hasPrimary = fs.existsSync(DATA_FILE);
+  const hasBackup = DATA_FILE !== BACKUP_FILE && fs.existsSync(BACKUP_FILE);
+  const hasOld = OLD_DATA_FILE !== DATA_FILE && OLD_DATA_FILE !== BACKUP_FILE && fs.existsSync(OLD_DATA_FILE);
+  const hasWorkspace = WORKSPACE_DATA_FILE !== DATA_FILE && WORKSPACE_DATA_FILE !== BACKUP_FILE && WORKSPACE_DATA_FILE !== OLD_DATA_FILE && fs.existsSync(WORKSPACE_DATA_FILE);
 
-  // 2. If primary failed, try backup file
-  if (!loadedSuccessfully && DATA_FILE !== BACKUP_FILE) {
-    console.warn("[State Load] Primary state file load failed. Trying backup file...");
+  // 1. Try primary file
+  if (hasPrimary) {
+    loadedSuccessfully = tryLoadFromFile(DATA_FILE);
+  }
+
+  // 2. If primary failed or was missing, try backup file if it exists
+  if (!loadedSuccessfully && hasBackup) {
+    if (hasPrimary) {
+      console.warn("[State Load] Primary state file load failed. Trying backup file...");
+    }
     loadedSuccessfully = tryLoadFromFile(BACKUP_FILE);
   }
 
-  // 3. If backup failed, try OLD_DATA_FILE
-  if (!loadedSuccessfully) {
-    console.warn("[State Load] Backup state file load failed. Trying old/workspace fallback files...");
-    loadedSuccessfully = tryLoadFromFile(OLD_DATA_FILE);
-    if (!loadedSuccessfully) {
-      tryLoadFromFile(WORKSPACE_DATA_FILE);
+  // 3. If backup failed or was missing, try old/workspace fallback files if they exist
+  if (!loadedSuccessfully && (hasOld || hasWorkspace)) {
+    if (hasPrimary || hasBackup) {
+      console.warn("[State Load] Backup state file load failed. Trying old/workspace fallback files...");
+    }
+    if (hasOld) {
+      loadedSuccessfully = tryLoadFromFile(OLD_DATA_FILE);
+    }
+    if (!loadedSuccessfully && hasWorkspace) {
+      loadedSuccessfully = tryLoadFromFile(WORKSPACE_DATA_FILE);
     }
   }
 
