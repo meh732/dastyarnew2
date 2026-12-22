@@ -347,6 +347,7 @@ interface InventorySearchIndex {
   version: number;
   exactMap: Map<string, InventoryItem[]>;
   zeroCoreMap: Map<string, Array<{ clean: string; item: InventoryItem }>>;
+  persianCodeEntries: Array<{ normalized: string; item: InventoryItem }>;
 }
 
 let inventoryIndexVersion = 0;
@@ -355,6 +356,20 @@ let cachedInventoryIndex: InventorySearchIndex | null = null;
 function invalidateInventoryIndex() {
   inventoryIndexVersion++;
   cachedInventoryIndex = null;
+}
+
+function normalizePersianPhrase(str: string | undefined | null): string {
+  if (!str) return "";
+  return normalizePersianArabicNumbers(str)
+    .toLowerCase()
+    .replace(/ك/g, 'ک')
+    .replace(/[يى]/g, 'ی')
+    .replace(/ة/g, 'ه')
+    .replace(/ؤ/g, 'و')
+    .replace(/[إأآء]/g, 'ا')
+    .replace(/[^\u0600-\u06FFa-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function getInventorySearchIndex(inventory: InventoryItem[]): InventorySearchIndex {
@@ -369,29 +384,57 @@ function getInventorySearchIndex(inventory: InventoryItem[]): InventorySearchInd
 
   const exactMap = new Map<string, InventoryItem[]>();
   const zeroCoreMap = new Map<string, Array<{ clean: string; item: InventoryItem }>>();
+  const persianCodeEntries: Array<{ normalized: string; item: InventoryItem }> = [];
 
   for (const item of inventory) {
     if (!item || !item.code) continue;
-    const clean = sanitizeCode(item.code);
-    if (!clean || clean.length < 3) continue;
-    if (/^\d+$/.test(clean) && clean.length < 4) continue;
+    const rawCode = String(item.code).trim();
+    const clean = sanitizeCode(rawCode);
+    const hasValidAlnumCode = Boolean(clean && clean.length >= 3 && (!/^\d+$/.test(clean) || clean.length >= 4));
 
-    let exactList = exactMap.get(clean);
-    if (!exactList) {
-      exactList = [];
-      exactMap.set(clean, exactList);
-    }
-    exactList.push(item);
+    if (hasValidAlnumCode) {
+      let exactList = exactMap.get(clean);
+      if (!exactList) {
+        exactList = [];
+        exactMap.set(clean, exactList);
+      }
+      exactList.push(item);
 
-    if (clean.length >= 6) {
-      const core = stripTrailingZeros(clean);
-      if (core.length >= 4) {
-        let coreList = zeroCoreMap.get(core);
-        if (!coreList) {
-          coreList = [];
-          zeroCoreMap.set(core, coreList);
+      if (clean.length >= 6) {
+        const core = stripTrailingZeros(clean);
+        if (core.length >= 4) {
+          let coreList = zeroCoreMap.get(core);
+          if (!coreList) {
+            coreList = [];
+            zeroCoreMap.set(core, coreList);
+          }
+          coreList.push({ clean, item });
         }
-        coreList.push({ clean, item });
+      }
+    } else {
+      // Support manually added items whose code contains Persian text (e.g. "لنت جلو" or "لنت-206")
+      const normPhrase = normalizePersianPhrase(rawCode);
+      if (normPhrase.length >= 3 && /[\u0600-\u06FF]/.test(normPhrase)) {
+        persianCodeEntries.push({ normalized: normPhrase, item });
+      }
+    }
+
+    // Also index explicit OEM part-number tokens placed inside item.name
+    // (either alphanumeric >=5 chars with letters+digits, or pure-numeric >=6 digits like 18846-10060)
+    if (item.name && item.name !== "بدون نام") {
+      const nameCandidates = extractMessageCodeCandidates(item.name);
+      for (const tok of nameCandidates) {
+        if (tok === clean) continue;
+        const isAlnumOem = tok.length >= 5 && /[a-z]/.test(tok) && /\d/.test(tok);
+        const isNumericOem = tok.length >= 6 && /^\d+$/.test(tok);
+        if (isAlnumOem || isNumericOem) {
+          let exactList = exactMap.get(tok);
+          if (!exactList) {
+            exactList = [];
+            exactMap.set(tok, exactList);
+          }
+          if (!exactList.includes(item)) exactList.push(item);
+        }
       }
     }
   }
@@ -401,7 +444,8 @@ function getInventorySearchIndex(inventory: InventoryItem[]): InventorySearchInd
     length: inventory.length,
     version: inventoryIndexVersion,
     exactMap,
-    zeroCoreMap
+    zeroCoreMap,
+    persianCodeEntries
   };
   return cachedInventoryIndex;
 }
@@ -432,6 +476,16 @@ function findMatchingInventoryItems(text: string, inventory: InventoryItem[], in
             }
           }
         }
+      }
+    }
+  }
+
+  // Also check manually added Persian/mixed-code items
+  if (index.persianCodeEntries.length > 0) {
+    const paddedText = ` ${normalizePersianPhrase(text)} `;
+    for (const entry of index.persianCodeEntries) {
+      if (!matchedSet.has(entry.item) && paddedText.includes(` ${entry.normalized} `)) {
+        matchedSet.add(entry.item);
       }
     }
   }
@@ -1010,8 +1064,11 @@ let userbotWatchedPollQueue: string[] = [];
 let userbotPollCursor = 0;
 let userbotPollerInterval: ReturnType<typeof setInterval> | null = null;
 let userbotIsPolling = false;
-let userbotFloodUntil = 0;
+let userbotPollFloodUntil = 0;
 let userbotLastHealthOkAt = 0;
+let userbotLastGetStateAt = 0;
+let userbotLastDialogRetryAt = 0;
+let userbotReconnectingSince = 0;
 let userbotConsecutiveHealthFailures = 0;
 let userbotStartPromise: Promise<boolean> | null = null;
 let userbotActiveSessionFingerprint = "";
@@ -1022,8 +1079,12 @@ const USERBOT_DIALOGS_CACHE_TTL_MS = 60_000;
 const USERBOT_SENDER_CACHE_TTL_MS = 30 * 60_000;
 const USERBOT_PROCESSED_TTL_MS = 2 * 60 * 60_000;
 const USERBOT_MAX_PROCESSED_CACHE = 10_000;
-const USERBOT_POLL_INTERVAL_MS = 10_000;
-const USERBOT_POLL_GROUPS_PER_TICK = 4;
+// Flood-safe catch-up cadence for servers running multiple bots on the same IP:
+// 1 group every ~40s (with jitter) keeps RPC load ~16x lower while still catching missed messages,
+// while real-time NewMessage + instant UpdateChannelTooLong handle live traffic.
+const USERBOT_POLL_INTERVAL_MS = 40_000 + Math.floor(Math.random() * 8_000);
+const USERBOT_POLL_GROUPS_PER_TICK = 1;
+const USERBOT_GETSTATE_HEARTBEAT_MS = 4 * 60_000; // Keep Telegram push stream awake every 4 min (15 tiny RPCs/hr)
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -1317,6 +1378,9 @@ async function processUserbotMessage(
 ): Promise<void> {
   try {
     if (!message) return;
+    // Sync inventory/config from disk if changed (2s mtime cache -> ~0ms overhead)
+    // Ensures items manually added from the bot or panel are NEVER missed!
+    loadState();
     if (state.config.userbotEnabled === false) return;
 
     // Use rawText/message FIRST to avoid GramJS MarkdownParser injecting ** or __ into part codes!
@@ -1525,8 +1589,8 @@ async function processUserbotMessage(
     const matchedItems = findMatchingInventoryItems(rawText, state.inventory);
     if (matchedItems.length === 0) return;
 
-    const availableItems = matchedItems.filter(item => Number(item.stock) > 0);
-    if (availableItems.length === 0) return;
+    // Include ALL matched items (including stock === 0, e.g. manually added items via inline button)
+    const availableItems = matchedItems;
 
     // 7. Message MATCHED! Now resolve sender details & re-check NEVER_NOTIFY by username
     const senderMeta = resolvedSender || await resolveUserbotSender(message);
@@ -1637,7 +1701,7 @@ async function processUserbotMessage(
           }
         }
 
-        if (!customerNotifiedByBot && userbotClient?.connected && Date.now() >= userbotFloodUntil) {
+        if (!customerNotifiedByBot && userbotClient?.connected && Date.now() >= userbotPollFloodUntil) {
           try {
             await withTimeout(
               userbotClient.sendMessage(senderId, { message: pmText, parseMode: "html" }),
@@ -1647,7 +1711,7 @@ async function processUserbotMessage(
           } catch (ue: any) {
             const floodSecs = extractFloodWaitSeconds(ue);
             if (floodSecs > 0) {
-              userbotFloodUntil = Date.now() + (floodSecs + 2) * 1000;
+              userbotPollFloodUntil = Date.now() + (floodSecs + 2) * 1000;
             }
             console.warn("Userbot failed to PM client:", ue?.message || ue);
             break;
@@ -1804,7 +1868,7 @@ async function refreshWatchedGroupsFromConfig(client?: TelegramClient | null) {
 
 async function pollSingleUserbotGroup(client: TelegramClient, normChatId: string): Promise<void> {
   if (!client?.connected || state.config.userbotEnabled === false) return;
-  if (Date.now() < userbotFloodUntil) return;
+  if (Date.now() < userbotPollFloodUntil) return;
 
   const meta = userbotChatMetaCache.get(normChatId);
   if (!meta || !meta.inputEntity) return;
@@ -1847,8 +1911,9 @@ async function pollSingleUserbotGroup(client: TelegramClient, normChatId: string
   } catch (err: any) {
     const floodSecs = extractFloodWaitSeconds(err);
     if (floodSecs > 0) {
-      userbotFloodUntil = Date.now() + (floodSecs + 2) * 1000;
-      console.warn(`[Userbot] FloodWait (${floodSecs}s) during catch-up poll; backing off gracefully.`);
+      // Only pause catch-up polling during GetHistory FloodWait; keep real-time & GetState heartbeat alive!
+      userbotPollFloodUntil = Date.now() + (floodSecs + 5) * 1000;
+      console.warn(`[Userbot] FloodWait (${floodSecs}s) during catch-up poll; pausing poll only (real-time listener stays active).`);
       return;
     }
     const errMsg = String(err?.message || err || "");
@@ -1869,12 +1934,23 @@ async function pollSingleUserbotGroup(client: TelegramClient, normChatId: string
 async function runUserbotCatchUpCycle(): Promise<void> {
   if (userbotIsPolling) return;
   if (!userbotClient || !userbotClient.connected || state.config.userbotEnabled === false) return;
-  if (Date.now() < userbotFloodUntil) return;
+  if (Date.now() < userbotPollFloodUntil) return;
 
   userbotIsPolling = true;
   try {
     const client = userbotClient;
     if (!client?.connected) return;
+
+    // Auto-retry dialog preload if initial startup failed and watchlist is still empty
+    if (userbotWatchedPollQueue.length === 0 && Date.now() - userbotLastDialogRetryAt > 120_000) {
+      userbotLastDialogRetryAt = Date.now();
+      try {
+        await fetchUserbotDialogsCached(true);
+        await refreshWatchedGroupsFromConfig(client);
+      } catch (retryErr: any) {
+        console.warn("[Userbot] Retry dialog sync warning:", retryErr?.message || retryErr);
+      }
+    }
 
     // 1. Prioritize any channels that just sent UpdateChannelTooLong
     if (pendingChannelCatchUps.size > 0) {
@@ -1882,18 +1958,19 @@ async function runUserbotCatchUpCycle(): Promise<void> {
       pendingChannelCatchUps.clear();
       for (const chanId of urgent) {
         if (!userbotClient || userbotClient !== client) break;
+        if (Date.now() < userbotPollFloodUntil) break;
         await pollSingleUserbotGroup(client, chanId);
       }
     }
 
-    // 2. Round-robin catch-up across watched groups
+    // 2. Gentle round-robin catch-up across watched groups (1 group per tick, flood-safe for multi-bot servers)
     const total = userbotWatchedPollQueue.length;
     if (total === 0) return;
 
     const batchSize = Math.min(USERBOT_POLL_GROUPS_PER_TICK, total);
     for (let i = 0; i < batchSize; i++) {
       if (!userbotClient || userbotClient !== client || !client.connected) break;
-      if (Date.now() < userbotFloodUntil) break;
+      if (Date.now() < userbotPollFloodUntil) break;
       const idx = (userbotPollCursor + i) % total;
       const normChatId = userbotWatchedPollQueue[idx];
       await pollSingleUserbotGroup(client, normChatId);
@@ -1904,12 +1981,34 @@ async function runUserbotCatchUpCycle(): Promise<void> {
   }
 }
 
+function isUserbotTransportHealthy(client: TelegramClient | null): boolean {
+  if (!client || !client.connected) return false;
+  const sender: any = (client as any)._sender;
+  if (!sender) return true;
+  if (sender._connection && sender._connection._connected === false) {
+    return false;
+  }
+  if (sender.isReconnecting) {
+    if (!userbotReconnectingSince) {
+      userbotReconnectingSince = Date.now();
+    }
+    // If GramJS internal reconnect has been stuck for > 60s, declare transport unhealthy
+    if (Date.now() - userbotReconnectingSince > 60_000) {
+      return false;
+    }
+  } else {
+    userbotReconnectingSince = 0;
+  }
+  return true;
+}
+
 async function stopUserbot(clearSessionState = false) {
   if (userbotPollerInterval) {
     clearInterval(userbotPollerInterval);
     userbotPollerInterval = null;
   }
   pendingChannelCatchUps.clear();
+  userbotReconnectingSince = 0;
 
   const oldClient = userbotClient;
   userbotClient = null;
@@ -1934,7 +2033,8 @@ async function stopUserbot(clearSessionState = false) {
     userbotWatchedPollQueue = [];
     userbotDialogsCache = null;
     userbotActiveSessionFingerprint = "";
-    userbotFloodUntil = 0;
+    userbotPollFloodUntil = 0;
+    userbotLastGetStateAt = 0;
   }
 }
 
@@ -1985,7 +2085,10 @@ async function startUserbot(): Promise<boolean> {
 
       userbotClient = client;
       userbotActiveSessionFingerprint = newFingerprint;
-      userbotLastHealthOkAt = Date.now();
+      const now = Date.now();
+      userbotLastHealthOkAt = now;
+      userbotLastGetStateAt = now;
+      userbotReconnectingSince = 0;
       userbotConsecutiveHealthFailures = 0;
 
       // Preload dialogs to warm _entityCache (accessHashes) & initialize watched groups
@@ -2004,7 +2107,10 @@ async function startUserbot(): Promise<boolean> {
         await processUserbotMessage(event.message, "realtime");
       }, new NewMessage({}));
 
-      // 2. Raw update handler to catch UpdateChannelTooLong (which GramJS ignores natively!)
+      // 2. Raw update handler:
+      //    - Catches UpdateChannelTooLong (which GramJS ignores natively!)
+      //    - Catches NewSessionCreated after internal GramJS TCP reconnect and immediately
+      //      calls updates.GetState() so Telegram NEVER stops pushing group updates!
       client.addEventHandler((update: any) => {
         if (!update) return;
         const cls = update.className || "";
@@ -2018,18 +2124,34 @@ async function startUserbot(): Promise<boolean> {
           userbotLastHealthOkAt = Date.now();
           userbotConsecutiveHealthFailures = 0;
         }
+        if (cls === "NewSessionCreated" || cls === "UpdateConnectionState") {
+          const isConnectedState = cls === "NewSessionCreated" || update.state === 1;
+          if (isConnectedState && userbotClient === client && client?.connected) {
+            userbotReconnectingSince = 0;
+            withTimeout(client.invoke(new Api.updates.GetState()), 10000, "raw.GetStateOnReconnect")
+              .then(() => {
+                userbotLastGetStateAt = Date.now();
+                userbotLastHealthOkAt = Date.now();
+                userbotConsecutiveHealthFailures = 0;
+              })
+              .catch(() => {});
+            setTimeout(() => {
+              runUserbotCatchUpCycle().catch(() => {});
+            }, 2000);
+          }
+        }
         if (cls === "UpdateChannelTooLong" && update.channelId !== undefined) {
           const normId = normalizeChatIdKey(update.channelId);
           if (normId) {
             pendingChannelCatchUps.add(normId);
             setTimeout(() => {
               runUserbotCatchUpCycle().catch(() => {});
-            }, 400);
+            }, 500);
           }
         }
       }, new Raw({}));
 
-      // 3. Start lightweight hybrid catch-up poller (catches any supergroup messages Telegram drops!)
+      // 3. Start gentle, flood-safe catch-up poller (1 group per ~40s + instant UpdateChannelTooLong)
       userbotPollerInterval = setInterval(() => {
         runUserbotCatchUpCycle().catch(() => {});
       }, USERBOT_POLL_INTERVAL_MS);
@@ -2038,10 +2160,10 @@ async function startUserbot(): Promise<boolean> {
       if (hadPreviousWatermarks) {
         setTimeout(() => {
           runUserbotCatchUpCycle().catch(() => {});
-        }, 1500);
+        }, 2000);
       }
 
-      console.log("🚀 Userbot successfully connected (real-time + hybrid catch-up active).");
+      console.log("🚀 Userbot successfully connected (real-time + 4m GetState keepalive + flood-safe catch-up).");
       return true;
     } catch (err) {
       console.error("Failed to start Userbot client", err);
@@ -3066,11 +3188,17 @@ async function startBot() {
 
         const code = parts[0].trim();
         const name = parts[1].trim();
-        const stockStr = parts[2] ? parts[2].trim() : "1";
+        const stockStr = parts[2] ? normalizePersianArabicNumbers(parts[2]).trim() : "1";
         const stock = isNaN(Number(stockStr)) ? 1 : Number(stockStr);
 
         if (!state.inventory) state.inventory = [];
-        const existingIdx = state.inventory.findIndex(item => sanitizeCode(item.code) === sanitizeCode(code));
+        const cleanCode = sanitizeCode(code);
+        const normCodePhrase = normalizePersianPhrase(code);
+        const existingIdx = state.inventory.findIndex(item => {
+          const itemClean = sanitizeCode(item.code);
+          if (cleanCode && itemClean) return itemClean === cleanCode;
+          return normalizePersianPhrase(item.code) === normCodePhrase;
+        });
 
         if (existingIdx !== -1) {
           state.inventory[existingIdx] = { code, name, stock };
@@ -3079,6 +3207,7 @@ async function startBot() {
           state.inventory.push({ code, name, stock });
           ctx.reply(`✅ کالا با موفقیت افزوده شد:\nکد: \`${code}\`\nنام: ${name}\nموجودی: ${stock}`);
         }
+        invalidateInventoryIndex();
         saveState();
       } else {
         if (ctx.chat.type === "private") {
@@ -3369,12 +3498,17 @@ async function startBot() {
                 
                 let itemStock = 1;
                 if (stockIdx !== -1 && row[stockIdx] !== undefined && row[stockIdx] !== null && String(row[stockIdx]).trim() !== "") {
-                  const numValue = Number(row[stockIdx]);
+                  const numValue = Number(normalizePersianArabicNumbers(String(row[stockIdx])).trim());
                   itemStock = isNaN(numValue) ? 0 : numValue;
                 }
 
                 const sanitizedInputCode = sanitizeCode(rawCode);
-                const existingIdx = existingInventory.findIndex(item => sanitizeCode(item.code) === sanitizedInputCode);
+                const normInputPhrase = normalizePersianPhrase(rawCode);
+                const existingIdx = existingInventory.findIndex(item => {
+                  const itemClean = sanitizeCode(item.code);
+                  if (sanitizedInputCode && itemClean) return itemClean === sanitizedInputCode;
+                  return normalizePersianPhrase(item.code) === normInputPhrase;
+                });
 
                 if (existingIdx !== -1) {
                   existingInventory[existingIdx] = {
@@ -3529,7 +3663,13 @@ async function startBot() {
               const { code, name } = session.data;
               
               if (!state.inventory) state.inventory = [];
-              const existingIdx = state.inventory.findIndex(item => sanitizeCode(item.code) === sanitizeCode(code));
+              const cleanCode = sanitizeCode(code);
+              const normCodePhrase = normalizePersianPhrase(code);
+              const existingIdx = state.inventory.findIndex(item => {
+                const itemClean = sanitizeCode(item.code);
+                if (cleanCode && itemClean) return itemClean === cleanCode;
+                return normalizePersianPhrase(item.code) === normCodePhrase;
+              });
 
               if (existingIdx !== -1) {
                 state.inventory[existingIdx] = { code, name, stock };
@@ -3538,6 +3678,7 @@ async function startBot() {
                 state.inventory.push({ code, name, stock });
                 ctx.reply(`✅ کالا با موفقیت افزوده شد:\nکد: \`${code}\`\nنام: ${name}\nموجودی: ${stock}`, { parse_mode: 'Markdown' });
               }
+              invalidateInventoryIndex();
               saveState();
               delete adminSessions[ctx.from.id];
               return;
@@ -3547,9 +3688,16 @@ async function startBot() {
                 return ctx.reply("❌ لطفا تعداد موجودی جدید را به صورت عدد وارد کنید:");
               }
               const { code } = session.data;
-              const existingIdx = state.inventory.findIndex(item => sanitizeCode(item.code) === sanitizeCode(code));
+              const cleanCode = sanitizeCode(code);
+              const normCodePhrase = normalizePersianPhrase(code);
+              const existingIdx = state.inventory.findIndex(item => {
+                const itemClean = sanitizeCode(item.code);
+                if (cleanCode && itemClean) return itemClean === cleanCode;
+                return normalizePersianPhrase(item.code) === normCodePhrase;
+              });
               if (existingIdx !== -1) {
                 state.inventory[existingIdx].stock = stockToAdd;
+                invalidateInventoryIndex();
                 saveState();
                 ctx.reply(`✅ موجودی کالا بروز شد.\nکد: \`${code}\`\nموجودی جدید: ${state.inventory[existingIdx].stock}`, { parse_mode: 'Markdown' });
               } else {
@@ -3844,20 +3992,20 @@ async function startBot() {
           let hasAvailable = false;
           
           for (const item of foundItems) {
-            if (Number(item.stock) > 0) {
-              hasAvailable = true;
-              
-              // Add customer request record to local database
-              if (!state.customers) state.customers = [];
-              state.customers.push({
-                 userId: String(ctx.from.id),
-                 username: ctx.from.username || "بدون‌نام",
-                 chatId: String(ctx.chat.id),
-                 chatTitle: ctx.chat.title || "گروه ناشناس",
-                 itemCode: String(item.code),
-                 itemName: String(item.name),
-                 date: new Date().toISOString()
-              });
+            // Include ALL matched items (even with stock === 0)
+            hasAvailable = true;
+            
+            // Add customer request record to local database
+            if (!state.customers) state.customers = [];
+            state.customers.push({
+               userId: String(ctx.from.id),
+               username: ctx.from.username || "بدون‌نام",
+               chatId: String(ctx.chat.id),
+               chatTitle: ctx.chat.title || "گروه ناشناس",
+               itemCode: String(item.code),
+               itemName: String(item.name),
+               date: new Date().toISOString()
+            });
 
               adminNotifyMsg += `✅ <b>کد محصول:</b> <code>${escapeHtml(item.code)}</code>\n`;
               adminNotifyMsg += `🔸 <b>نام محصول:</b> ${escapeHtml(item.name)}\n`;
@@ -3882,7 +4030,6 @@ async function startBot() {
                   console.warn("Failed to send PM directly to user, completely silent in group per admin preference.", pvError);
                 }
               }
-            }
           }
 
           if (hasAvailable) {
@@ -3927,8 +4074,44 @@ async function startBot() {
       }
     });
 
-    // We use long polling
-    await bot.launch();
+    // CRITICAL FIX: In Telegraf v4, bot.launch() resolves ONLY when bot.stop() is called!
+    // Awaiting bot.launch() directly caused checkAndRecoverBot() to deadlock for HOURS!
+    // Instead, resolve immediately inside the onLaunch callback (with 15s safety timeout)
+    // and attach a background .catch() handler so polling drops cleanly reset `bot = null`.
+    const activeBot = bot;
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const launchTimer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      }, 15000);
+
+      activeBot.launch({}, () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(launchTimer);
+          resolve();
+        }
+      }).catch((launchErr: any) => {
+        const errMsg = String(launchErr?.message || launchErr || "");
+        console.error("Bot polling loop exited with error:", errMsg);
+        if (!settled) {
+          settled = true;
+          clearTimeout(launchTimer);
+          reject(launchErr);
+        } else if (bot === activeBot) {
+          try { activeBot.stop(); } catch (_) {}
+          bot = null;
+          if (errMsg.includes("401") || errMsg.includes("Unauthorized")) {
+            state.isRunning = false;
+            saveState();
+          }
+        }
+      });
+    });
+
     state.isRunning = true;
     saveState();
     console.log("Bot started successfully");
@@ -3938,7 +4121,7 @@ async function startBot() {
     // Crucial fix: Do NOT set state.isRunning to false on connection/network/polling/conflict errors.
     // Setting bot to null triggers the supervisor restart.
     bot = null;
-    
+
     // Check if it is a fatal token error (like 401 Unauthorized)
     if (e.message && (e.message.includes("401") || e.message.includes("Unauthorized"))) {
       state.isRunning = false;
@@ -3948,74 +4131,93 @@ async function startBot() {
   }
 }
 
-// Reconnection supervisor
-let isReconnecting = false;
+// Decoupled reconnection supervisors (Main Bot and Userbot NEVER block each other!)
+let isReconnectingBot = false;
+let isReconnectingUserbot = false;
 let lastUserbotStartAttempt = 0;
 
-async function checkAndRecoverBot() {
-  if (isReconnecting) return;
-  isReconnecting = true;
+async function checkAndRecoverMainBot() {
+  if (isReconnectingBot) return;
+  isReconnectingBot = true;
   try {
-    // 1. Recover main Telegraf bot if active but instance is null/stopped
-    if (state.isRunning && !bot) {
+    if (state.isRunning && !bot && state.config.token && state.config.adminId) {
       console.log("🔄 Background Supervisor: Bot was supposed to be running but is inactive. Recovering...");
       await startBot();
     }
-
-    // 2. Active zombie-proof health check & recovery for Userbot
-    if (state.config.userbotSession && state.config.userbotEnabled !== false) {
-      const now = Date.now();
-      let needsFullRestart = false;
-      let restartReason = "";
-
-      if (!userbotClient) {
-        needsFullRestart = true;
-        restartReason = "client is null";
-      } else if (!userbotClient.connected) {
-        needsFullRestart = true;
-        restartReason = "client.connected is false";
-      } else if (userbotConsecutiveHealthFailures >= 2) {
-        needsFullRestart = true;
-        restartReason = `consecutive health/poll failures (${userbotConsecutiveHealthFailures})`;
-      } else if (now - userbotLastHealthOkAt > 90_000 && now >= userbotFloodUntil) {
-        // Silent-freeze detection: actively probe MTProto with a strict 10s timeout
-        try {
-          await withTimeout(
-            userbotClient.invoke(new Api.updates.GetState()),
-            10000,
-            "watchdog.GetState"
-          );
-          userbotLastHealthOkAt = Date.now();
-          userbotConsecutiveHealthFailures = 0;
-        } catch (probeErr: any) {
-          const floodSecs = extractFloodWaitSeconds(probeErr);
-          if (floodSecs > 0) {
-            userbotFloodUntil = Date.now() + (floodSecs + 2) * 1000;
-            userbotLastHealthOkAt = Date.now();
-          } else {
-            needsFullRestart = true;
-            restartReason = `MTProto health probe failed (${probeErr?.message || probeErr})`;
-          }
-        }
-      }
-
-      if (needsFullRestart) {
-        if (now - lastUserbotStartAttempt > 30_000) {
-          console.log(`🔄 Background Supervisor: Userbot unhealthy (${restartReason}). Performing clean full reconnect...`);
-          lastUserbotStartAttempt = now;
-          await startUserbot();
-        }
-      }
-    }
   } catch (err) {
-    console.error("🔄 Background Supervisor: Error trying to recover bots:", err);
+    console.error("🔄 Background Supervisor: Error recovering main bot:", err);
   } finally {
-    isReconnecting = false;
+    isReconnectingBot = false;
   }
 }
 
-// Check every 30 seconds to make sure the bot is up and running if intended
-setInterval(checkAndRecoverBot, 30000);
+async function checkAndRecoverUserbot() {
+  if (isReconnectingUserbot) return;
+  if (!state.config.userbotSession || state.config.userbotEnabled === false) return;
+
+  isReconnectingUserbot = true;
+  try {
+    const now = Date.now();
+    let needsFullRestart = false;
+    let restartReason = "";
+
+    if (!userbotClient) {
+      needsFullRestart = true;
+      restartReason = "client is null";
+    } else if (!isUserbotTransportHealthy(userbotClient)) {
+      needsFullRestart = true;
+      restartReason = !userbotClient.connected ? "client.connected is false" : "underlying MTProto transport disconnected/stuck";
+    } else if (userbotConsecutiveHealthFailures >= 2) {
+      needsFullRestart = true;
+      restartReason = `consecutive health/poll failures (${userbotConsecutiveHealthFailures})`;
+    } else if (now - userbotLastGetStateAt >= USERBOT_GETSTATE_HEARTBEAT_MS) {
+      // Mandatory 4-minute GetState() keepalive (independent of GetHistory polling & FloodWait):
+      // Keeps Telegram's server-side update delivery awake 24/7 and detects frozen TCP sockets immediately!
+      try {
+        await withTimeout(
+          userbotClient.invoke(new Api.updates.GetState()),
+          10000,
+          "heartbeat.GetState"
+        );
+        userbotLastGetStateAt = Date.now();
+        userbotLastHealthOkAt = Date.now();
+        userbotConsecutiveHealthFailures = 0;
+      } catch (probeErr: any) {
+        const floodSecs = extractFloodWaitSeconds(probeErr);
+        if (floodSecs > 0) {
+          // Even on FloodWait, push next GetState check safely without killing the session
+          userbotLastGetStateAt = Date.now() + Math.min(floodSecs, 300) * 1000;
+          console.warn(`[Userbot] GetState heartbeat FloodWait (${floodSecs}s).`);
+        } else {
+          needsFullRestart = true;
+          restartReason = `MTProto GetState heartbeat failed (${probeErr?.message || probeErr})`;
+        }
+      }
+    }
+
+    if (needsFullRestart && now - lastUserbotStartAttempt > 30_000) {
+      console.log(`🔄 Background Supervisor: Userbot unhealthy (${restartReason}). Reconnecting socket with saved session...`);
+      lastUserbotStartAttempt = now;
+      await startUserbot();
+    }
+  } catch (err) {
+    console.error("🔄 Background Supervisor: Error recovering userbot:", err);
+  } finally {
+    isReconnectingUserbot = false;
+  }
+}
+
+async function checkAndRecoverBot() {
+  await Promise.allSettled([
+    checkAndRecoverMainBot(),
+    checkAndRecoverUserbot()
+  ]);
+}
+
+// Check every 30 seconds to make sure both bots stay awake and healthy
+setInterval(() => {
+  checkAndRecoverBot().catch(() => {});
+}, 30000);
 
 // Auto-start on boot if configured and wasn't explicitly shut down by user
 if (state.isRunning !== false && state.config.token && state.config.adminId) {
@@ -4034,10 +4236,16 @@ if (state.config.userbotSession && state.config.userbotEnabled !== false) {
 app.get("/api/cron-keepalive", async (req, res) => {
   console.log("⏰ Cron Keepalive ping received.");
   await checkAndRecoverBot();
+  const now = Date.now();
   res.json({
     success: true,
     status: state.isRunning ? "running" : "stopped",
     botActive: !!bot,
+    userbotActive: !!userbotClient?.connected,
+    userbotTransportHealthy: isUserbotTransportHealthy(userbotClient),
+    userbotWatchedGroups: userbotWatchedPollQueue.length,
+    userbotLastHeartbeatAgoSec: userbotLastGetStateAt ? Math.round((now - userbotLastGetStateAt) / 1000) : null,
+    userbotPollFloodRemainingSec: userbotPollFloodUntil > now ? Math.round((userbotPollFloodUntil - now) / 1000) : 0,
     timestamp: new Date().toISOString()
   });
 });
