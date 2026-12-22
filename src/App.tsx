@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import { 
   Bot, Upload, Settings, List, Save, Play, Square, Server, CheckCircle2, 
@@ -175,30 +175,34 @@ export default function App() {
   const [backupPreview, setBackupPreview] = useState<FullBackupData | null>(null);
   const [jsonFileName, setJsonFileName] = useState('');
 
+  const hasLoadedDialogsRef = useRef(false);
+  const isFetchingStateRef = useRef(false);
+
   useEffect(() => {
-    fetchState();
+    fetchState(false);
     const interval = setInterval(() => {
-      fetchState();
-    }, 5000);
+      fetchState(true);
+    }, 10000);
     return () => clearInterval(interval);
   }, []);
 
   useEffect(() => {
-    fetchState();
+    fetchState(true);
     if (activeTab === 'system_manager') {
       fetchGitStatus();
       fetchSystemLogs();
     }
   }, [activeTab]);
 
-  const fetchDialogGroups = async () => {
+  const fetchDialogGroups = async (force = false) => {
     setIsLoadingDialogs(true);
     try {
-      const res = await fetch('/api/userbot/dialogs');
+      const res = await fetch(force ? '/api/userbot/dialogs?force=true' : '/api/userbot/dialogs');
       if (res.ok) {
         const data = await res.json();
         if (data.success && data.groups) {
           setDialogGroups(data.groups);
+          hasLoadedDialogsRef.current = true;
         }
       }
     } catch (err) {
@@ -226,7 +230,9 @@ export default function App() {
     }));
   };
 
-  const fetchState = async () => {
+  const fetchState = async (isBackground = false) => {
+    if (isBackground && isFetchingStateRef.current) return;
+    isFetchingStateRef.current = true;
     try {
       const res = await fetch('/api/state');
       const data: AppState = await res.json();
@@ -347,40 +353,57 @@ export default function App() {
       }
 
       setState(data);
-      
+
       const loadedApiId = data.config?.userbotApiId || '';
       const loadedApiHash = data.config?.userbotApiHash || '';
-      
-      setUserbotApiIdInput(loadedApiId);
-      setUserbotApiHashInput(loadedApiHash);
+      const loadedSession = data.config?.userbotSession || '';
 
-      setConfig({
-        token: data.config?.token || '',
-        adminId: data.config?.adminId || '',
-        groupId: data.config?.groupId || '',
-        customerMessage: data.config?.customerMessage || '',
-        groupAccess: data.config?.groupAccess || 'all',
-        botEnabled: data.config?.botEnabled !== false,
-        disableCustomerPm: !!data.config?.disableCustomerPm,
-        userbotApiId: loadedApiId,
-        userbotApiHash: loadedApiHash,
-        userbotSession: data.config?.userbotSession || '',
-        userbotEnabled: data.config?.userbotEnabled !== false,
-        userbotGroups: data.config?.userbotGroups || '',
-        proxyUrl: data.config?.proxyUrl || '',
-        userRules: data.config?.userRules || []
-      });
+      if (!loadedSession) {
+        hasLoadedDialogsRef.current = false;
+      }
 
-      if (data.config?.userbotSession) {
-        // Fetch groups list on mount if already has session
+      if (!isBackground) {
+        setUserbotApiIdInput(loadedApiId);
+        setUserbotApiHashInput(loadedApiHash);
+
+        setConfig({
+          token: data.config?.token || '',
+          adminId: data.config?.adminId || '',
+          groupId: data.config?.groupId || '',
+          customerMessage: data.config?.customerMessage || '',
+          groupAccess: data.config?.groupAccess || 'all',
+          botEnabled: data.config?.botEnabled !== false,
+          disableCustomerPm: !!data.config?.disableCustomerPm,
+          userbotApiId: loadedApiId,
+          userbotApiHash: loadedApiHash,
+          userbotSession: loadedSession,
+          userbotEnabled: data.config?.userbotEnabled !== false,
+          userbotGroups: data.config?.userbotGroups || '',
+          proxyUrl: data.config?.proxyUrl || '',
+          userRules: data.config?.userRules || []
+        });
+      } else {
+        // Keep session & userRules synced without clobbering unsaved form inputs
+        setConfig(prev => ({
+          ...prev,
+          userbotSession: loadedSession,
+          userRules: data.config?.userRules || prev.userRules || []
+        }));
+      }
+
+      if (loadedSession && !hasLoadedDialogsRef.current) {
+        hasLoadedDialogsRef.current = true;
         setTimeout(() => {
-          fetchDialogGroups();
-        }, 100);
+          fetchDialogGroups(false);
+        }, 150);
       }
     } catch (err) {
       console.error(err);
-      showMessage('خطا در دریافت اطلاعات از سرور', 'error');
+      if (!isBackground) {
+        showMessage('خطا در دریافت اطلاعات از سرور', 'error');
+      }
     } finally {
+      isFetchingStateRef.current = false;
       setLoading(false);
     }
   };
@@ -1513,7 +1536,7 @@ export default function App() {
                             </div>
                             <button
                               type="button"
-                              onClick={fetchDialogGroups}
+                              onClick={() => fetchDialogGroups(true)}
                               disabled={isLoadingDialogs}
                               className="text-xs bg-purple-600 hover:bg-purple-700 text-white px-3.5 py-1.5 rounded-lg font-bold transition-all disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer text-center shadow-sm"
                             >
@@ -1532,7 +1555,7 @@ export default function App() {
                               <p className="text-xs text-gray-500">لیست گروه‌ها هنوز دریافت نشده است یا در حال حاضر خالی است.</p>
                               <button
                                 type="button"
-                                onClick={fetchDialogGroups}
+                                onClick={() => fetchDialogGroups(true)}
                                 className="text-xs bg-purple-600 hover:bg-purple-700 text-white font-bold py-1.5 px-4 rounded-lg transition-all mx-auto block mt-2 shadow-sm"
                               >
                                 دریافت و بروزرسانی لیست گروه‌ها
