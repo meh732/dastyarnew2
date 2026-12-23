@@ -119,11 +119,11 @@ fast_update() {
         echo -e "${GREEN}[OK] Dependencies cached.${NC}"
     fi
 
-    echo -e "${BLUE}⚡ [3/3] Fast compiling bundle...${NC}"
+    echo -e "${BLUE}⚡ [3/3] Building latest UI and server bundle...${NC}"
     if [ -f "$INSTALL_DIR/.env" ]; then
         sed -i '/^NODE_ENV=/d' "$INSTALL_DIR/.env" 2>/dev/null || true
     fi
-    SKIP_CLIENT_BUILD=true npm run build || echo -e "${YELLOW}[OK] Using pre-compiled dist bundle from GitHub.${NC}"
+    node build.js --all || (echo -e "${YELLOW}[!] Full UI build failed; trying server-only bundle...${NC}" && node build.js --server-only) || echo -e "${YELLOW}[OK] Using pre-compiled dist bundle from GitHub.${NC}"
 
     systemctl stop ${SERVICE_NAME} 2>/dev/null || true
     pkill -f "$INSTALL_DIR/dist/server.cjs" 2>/dev/null || true

@@ -5118,20 +5118,34 @@ app.post("/api/system/git-update", (req, res) => {
       }
     }
 
-    // 2. Build assets
-    addLog("کامپایل و بهینه‌سازی دارایی‌های وب و سرور (npm run build)...");
+    // 2. Build both client UI and server bundle (never skip UI after git pull!)
+    addLog("کامپایل و بیلد کامل رابط کاربری وب و سرور (node build.js --all)...");
+    let buildOk = false;
     try {
-      execSync("npm run build", { stdio: "inherit" });
-      addLog("✅ بیلد و کامپایل با موفقیت پایان یافت.");
+      execSync("node build.js --all", { stdio: "inherit", shell });
+      buildOk = true;
+      addLog("✅ بیلد کامل رابط کاربری و سرور با موفقیت انجام شد.");
     } catch (buildErr: any) {
-      addLog(`نکته بیلد: ${buildErr.message}`);
+      addLog(`⚠️ خطا در بیلد کامل: ${buildErr.message}`);
     }
 
-    addLog("🎉 فرآیند بروزرسانی کامل شد. تنظیمات اعمال گردیدند.");
+    let latestCommit = "";
+    try {
+      latestCommit = execSync('git log -1 --format="%h - %s"', { encoding: "utf8", shell }).trim();
+      if (latestCommit) addLog(`نسخه فعلی گیت: ${latestCommit}`);
+    } catch (_) {}
+
+    addLog(buildOk
+      ? "🎉 بروزرسانی کامل شد! لطفاً برای اعمال کامل کدهای جدید، سرویس را ری‌استارت کرده و صفحه را رفرش سخت (Ctrl+F5) کنید."
+      : "⚠️ کد از گیت دریافت شد اما بیلد کامل نشد؛ لطفاً روی سرور دستور npm install && node build.js --all را اجرا کنید."
+    );
 
     res.json({
-      success: true,
-      message: "بروزرسانی از گیت‌هاب با موفقیت انجام شد!",
+      success: buildOk,
+      commit: latestCommit,
+      message: buildOk
+        ? "بروزرسانی و بیلد کامل با موفقیت انجام شد! سرویس را ری‌استارت کنید و صفحه را رفرش سخت (Ctrl+F5) بزنید."
+        : "کدها دریافت شدند ولی بیلد کامل نشد. خروجی لاگ را بررسی کنید.",
       logs,
       updatedAt: new Date().toISOString()
     });
@@ -5279,9 +5293,20 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), "dist");
-    app.use(express.static(distPath));
-    // Support Vue/React router proxy to index.html
+    app.use(express.static(distPath, {
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith("index.html")) {
+          res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+          res.setHeader("Pragma", "no-cache");
+          res.setHeader("Expires", "0");
+        }
+      }
+    }));
+    // Support Vue/React router proxy to index.html without browser caching stale JS bundle references
     app.get("*", (req, res) => {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+      res.setHeader("Pragma", "no-cache");
+      res.setHeader("Expires", "0");
       res.sendFile(path.join(distPath, "index.html"));
     });
   }

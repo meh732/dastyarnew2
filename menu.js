@@ -397,9 +397,9 @@ async function updateFromGithub() {
     console.log(`${colors.green}[OK] Dependencies are up to date.${colors.reset}`);
   }
 
-  console.log(`\n${colors.blue}[3/3] Fast recompiling assets (npm run build)...${colors.reset}`);
+  console.log(`\n${colors.blue}[3/3] Rebuilding latest UI and server assets (node build.js --all)...${colors.reset}`);
   try {
-    execSync('npm run build', { stdio: 'inherit' });
+    execSync('node build.js --all', { stdio: 'inherit' });
     console.log(`${colors.green}[OK] Project successfully rebuilt.${colors.reset}`);
   } catch (e) {
     console.log(`${colors.yellow}Build note: ${e.message}${colors.reset}`);

@@ -217,6 +217,9 @@ export default function App() {
   const [jsonFileName, setJsonFileName] = useState('');
 
   const hasLoadedDialogsRef = useRef(false);
+  const hasLoadedInitialConfigRef = useRef(false);
+  const hasAttemptedAutoRestoreRef = useRef(false);
+  const isSettingsDirtyRef = useRef(false);
   const isFetchingStateRef = useRef(false);
 
   useEffect(() => {
@@ -228,7 +231,9 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    fetchState(true);
+    if (hasLoadedInitialConfigRef.current) {
+      fetchState(true);
+    }
     if (activeTab === 'system_manager') {
       fetchGitStatus();
       fetchSystemLogs();
@@ -280,115 +285,123 @@ export default function App() {
       
       let needsRestore = false;
       let restoredConfig = data.config;
+      const shouldRunAutoRestore = !isBackground && !hasAttemptedAutoRestoreRef.current;
 
-      // 1. Auto-restore configuration ONLY if server completely lost both token & adminId (ephemeral container restart)
-      if (!data.config?.token && !data.config?.adminId) {
-        const backupStr = localStorage.getItem('bot_config_backup');
-        if (backupStr) {
-          try {
-            const backupConfig = JSON.parse(backupStr);
-            if (backupConfig.token && backupConfig.adminId) {
-              console.log("Restoring bot configuration from browser localStorage backup...");
-              const restoreRes = await fetch('/api/config', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(backupConfig),
-              });
-              if (restoreRes.ok) {
-                restoredConfig = backupConfig;
-                needsRestore = true;
+      if (shouldRunAutoRestore) {
+        hasAttemptedAutoRestoreRef.current = true;
+
+        // 1. Auto-restore configuration ONLY once on initial load if server completely lost both token & adminId
+        if (!data.config?.token && !data.config?.adminId) {
+          const backupStr = localStorage.getItem('bot_config_backup');
+          if (backupStr) {
+            try {
+              const backupConfig = JSON.parse(backupStr);
+              if (backupConfig.token && backupConfig.adminId) {
+                console.log("Restoring bot configuration from browser localStorage backup...");
+                const restoreRes = await fetch('/api/config', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(backupConfig),
+                });
+                if (restoreRes.ok) {
+                  restoredConfig = backupConfig;
+                  needsRestore = true;
+                }
               }
+            } catch (e) {
+              console.error("Failed to restore config backup from localStorage", e);
             }
-          } catch (e) {
-            console.error("Failed to restore config backup from localStorage", e);
           }
         }
-      } else if (data.config?.token || data.config?.adminId) {
-        // Server has valid config; mirror it to localStorage so stale backups never override updates
+
+        // 2. Auto-restore inventory ONLY once on initial load if empty and we have a valid config token
+        if ((!data.inventory || data.inventory.length === 0) && restoredConfig?.token) {
+          const backupInvStr = localStorage.getItem('bot_inventory_backup');
+          if (backupInvStr) {
+            try {
+              const backupInv = JSON.parse(backupInvStr);
+              if (Array.isArray(backupInv) && backupInv.length > 0) {
+                console.log("Restoring inventory from browser localStorage backup...");
+                const restoreInvRes = await fetch('/api/inventory', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(backupInv),
+                });
+                if (restoreInvRes.ok) {
+                  needsRestore = true;
+                }
+              }
+            } catch (e) {
+              console.error("Failed to restore inventory backup from localStorage", e);
+            }
+          }
+        }
+
+        // 3. Auto-restore customers ONLY once on initial load if empty
+        if ((!data.customers || data.customers.length === 0) && restoredConfig?.token) {
+          const backupCustStr = localStorage.getItem('bot_customers_backup');
+          if (backupCustStr) {
+            try {
+              const backupCust = JSON.parse(backupCustStr);
+              if (Array.isArray(backupCust) && backupCust.length > 0) {
+                console.log("Restoring customers from browser localStorage backup...");
+                const restoreCustRes = await fetch('/api/customers', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(backupCust),
+                });
+                if (restoreCustRes.ok) {
+                  needsRestore = true;
+                }
+              }
+            } catch (e) {
+              console.error("Failed to restore customers backup from localStorage", e);
+            }
+          }
+        }
+
+        // 4. Auto-restore user rules ONLY once on initial load if empty
+        if ((!data.config?.userRules || data.config.userRules.length === 0) && restoredConfig?.token) {
+          const backupRulesStr = localStorage.getItem('bot_rules_backup');
+          if (backupRulesStr) {
+            try {
+              const backupRules = JSON.parse(backupRulesStr);
+              if (Array.isArray(backupRules) && backupRules.length > 0) {
+                console.log("Restoring user rules from browser localStorage backup...");
+                const restoreRulesRes = await fetch('/api/user-rules', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(backupRules),
+                });
+                if (restoreRulesRes.ok) {
+                  needsRestore = true;
+                }
+              }
+            } catch (e) {
+              console.error("Failed to restore user rules backup from localStorage", e);
+            }
+          }
+        }
+      }
+
+      // Always mirror valid server data to localStorage backups (never blocks or clears typing)
+      if (data.config?.token || data.config?.adminId) {
         localStorage.setItem('bot_config_backup', JSON.stringify(data.config));
       }
-
-      // 2. Auto-restore inventory if empty and we have a valid config token
-      if ((!data.inventory || data.inventory.length === 0) && restoredConfig?.token) {
-        const backupInvStr = localStorage.getItem('bot_inventory_backup');
-        if (backupInvStr) {
-          try {
-            const backupInv = JSON.parse(backupInvStr);
-            if (Array.isArray(backupInv) && backupInv.length > 0) {
-              console.log("Restoring inventory from browser localStorage backup...");
-              const restoreInvRes = await fetch('/api/inventory', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(backupInv),
-              });
-              if (restoreInvRes.ok) {
-                needsRestore = true;
-              }
-            }
-          } catch (e) {
-            console.error("Failed to restore inventory backup from localStorage", e);
-          }
-        }
-      } else if (data.inventory && data.inventory.length > 0) {
-        // We have valid server-side inventory. Store it in localStorage as a backup
+      if (data.inventory && data.inventory.length > 0) {
         localStorage.setItem('bot_inventory_backup', JSON.stringify(data.inventory));
       }
-
-      // 3. Auto-restore customers if empty
-      if ((!data.customers || data.customers.length === 0) && restoredConfig?.token) {
-        const backupCustStr = localStorage.getItem('bot_customers_backup');
-        if (backupCustStr) {
-          try {
-            const backupCust = JSON.parse(backupCustStr);
-            if (Array.isArray(backupCust) && backupCust.length > 0) {
-              console.log("Restoring customers from browser localStorage backup...");
-              const restoreCustRes = await fetch('/api/customers', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(backupCust),
-              });
-              if (restoreCustRes.ok) {
-                needsRestore = true;
-              }
-            }
-          } catch (e) {
-            console.error("Failed to restore customers backup from localStorage", e);
-          }
-        }
-      } else if (data.customers && data.customers.length > 0) {
-        // We have valid server-side customers. Store it in localStorage as a backup
+      if (data.customers && data.customers.length > 0) {
         localStorage.setItem('bot_customers_backup', JSON.stringify(data.customers));
       }
-
-      // 4. Auto-restore user rules if empty
-      if ((!data.config?.userRules || data.config.userRules.length === 0) && restoredConfig?.token) {
-        const backupRulesStr = localStorage.getItem('bot_rules_backup');
-        if (backupRulesStr) {
-          try {
-            const backupRules = JSON.parse(backupRulesStr);
-            if (Array.isArray(backupRules) && backupRules.length > 0) {
-              console.log("Restoring user rules from browser localStorage backup...");
-              const restoreRulesRes = await fetch('/api/user-rules', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(backupRules),
-              });
-              if (restoreRulesRes.ok) {
-                needsRestore = true;
-              }
-            }
-          } catch (e) {
-            console.error("Failed to restore user rules backup from localStorage", e);
-          }
-        }
-      } else if (data.config?.userRules && data.config.userRules.length > 0) {
+      if (data.config?.userRules && data.config.userRules.length > 0) {
         localStorage.setItem('bot_rules_backup', JSON.stringify(data.config.userRules));
       }
 
       if (needsRestore) {
-        // Re-fetch state once restore triggers complete
+        // Re-fetch once in background mode so unsaved inputs are NEVER clobbered
         setTimeout(() => {
-          fetchState();
+          fetchState(!hasLoadedInitialConfigRef.current ? false : true);
         }, 150);
         return;
       }
@@ -403,7 +416,8 @@ export default function App() {
         hasLoadedDialogsRef.current = false;
       }
 
-      if (!isBackground) {
+      if (!isBackground && !hasLoadedInitialConfigRef.current && !isSettingsDirtyRef.current) {
+        hasLoadedInitialConfigRef.current = true;
         setUserbotApiIdInput(loadedApiId);
         setUserbotApiHashInput(loadedApiHash);
 
@@ -424,12 +438,20 @@ export default function App() {
           userRules: data.config?.userRules || []
         });
       } else {
-        // Keep session & userRules synced without clobbering unsaved form inputs
-        setConfig(prev => ({
-          ...prev,
-          userbotSession: loadedSession,
-          userRules: data.config?.userRules || prev.userRules || []
-        }));
+        hasLoadedInitialConfigRef.current = true;
+        // Never overwrite form inputs while user is editing or during background polling;
+        // only sync external server-managed fields when they actually changed.
+        setConfig(prev => {
+          const nextRules = data.config?.userRules || prev.userRules || [];
+          const sessionChanged = prev.userbotSession !== loadedSession;
+          const rulesChanged = JSON.stringify(prev.userRules || []) !== JSON.stringify(nextRules);
+          if (!sessionChanged && !rulesChanged) return prev;
+          return {
+            ...prev,
+            userbotSession: loadedSession,
+            userRules: nextRules
+          };
+        });
       }
 
       if (loadedSession && !hasLoadedDialogsRef.current) {
@@ -896,6 +918,7 @@ export default function App() {
   const handleAddAdminId = () => {
     const incoming = parseAdminIds(newAdminIdInput);
     if (incoming.length === 0) return;
+    isSettingsDirtyRef.current = true;
     const merged = formatAdminIds([...parseAdminIds(config.adminId), ...incoming]);
     setConfig(prev => ({ ...prev, adminId: merged }));
     setNewAdminIdInput('');
@@ -903,6 +926,7 @@ export default function App() {
   };
 
   const handleRemoveAdminId = (idToRemove: string) => {
+    isSettingsDirtyRef.current = true;
     const targetKey = idToRemove.toLowerCase().replace(/^@/, '');
     const remaining = parseAdminIds(config.adminId).filter(
       item => item.toLowerCase().replace(/^@/, '') !== targetKey
@@ -930,6 +954,7 @@ export default function App() {
         return;
       }
 
+      isSettingsDirtyRef.current = false;
       if (data.config) {
         setConfig(prev => ({
           ...prev,
@@ -944,7 +969,7 @@ export default function App() {
         localStorage.setItem('bot_config_backup', JSON.stringify(data.config));
       } else {
         setConfig(prev => ({ ...prev, adminId: mergedAdminId }));
-        await fetchState(false);
+        await fetchState(true);
       }
 
       setNewAdminIdInput('');
@@ -1447,7 +1472,10 @@ export default function App() {
                     <input 
                       type="password"
                       value={config.token}
-                      onChange={e => setConfig({...config, token: e.target.value})}
+                      onChange={e => {
+                        isSettingsDirtyRef.current = true;
+                        setConfig({...config, token: e.target.value});
+                      }}
                       placeholder="1234567890:AAH..."
                       className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all text-left dir-ltr"
                     />
@@ -1495,8 +1523,12 @@ export default function App() {
                     <div className="flex flex-col sm:flex-row gap-2">
                       <input
                         type="text"
+                        autoComplete="off"
                         value={newAdminIdInput}
-                        onChange={e => setNewAdminIdInput(e.target.value)}
+                        onChange={e => {
+                          isSettingsDirtyRef.current = true;
+                          setNewAdminIdInput(e.target.value);
+                        }}
                         onKeyDown={e => {
                           if (e.key === 'Enter') {
                             e.preventDefault();

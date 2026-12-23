@@ -57,11 +57,11 @@ try {
   ]);
   const distIndexMtime = fs.existsSync(distIndex) ? fs.statSync(distIndex).mtimeMs : 0;
 
-  // Build Client UI when in AI Studio, when --client/--all is passed, or when src/ is newer than dist/index.html (with 5s git checkout tolerance)
+  // Always rebuild Client UI when Vite is available unless explicitly skipped with --server-only or SKIP_CLIENT_BUILD=true.
+  // (Relying on mtime failed after `git pull`/`git reset --hard`, which stamps src/ and dist/ with the same time.)
   const needsClientBuild =
     !args.includes('--server-only') &&
-    process.env.SKIP_CLIENT_BUILD !== 'true' &&
-    (isAiStudio || args.includes('--client') || args.includes('--all') || !distIndexMtime || (clientSrcMtime - distIndexMtime > 5000));
+    process.env.SKIP_CLIENT_BUILD !== 'true';
 
   if (needsClientBuild) {
     console.log('⚡ Building Client UI with Vite...');
@@ -72,7 +72,7 @@ try {
     }
     execSync('npx vite build', { stdio: 'inherit' });
   } else {
-    console.log('⚡ Client UI in dist/ is already up-to-date (instant skip).');
+    console.log('⚡ Skipping Client UI build (explicit --server-only or SKIP_CLIENT_BUILD=true).');
   }
 
   console.log('⚡ Bundling Server with esbuild (instant 0.2s)...');
