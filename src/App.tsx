@@ -90,6 +90,41 @@ const sanitizeCode = (code: string | undefined | null): string => {
   return normalized.replace(/[^a-z0-9]/g, '');
 };
 
+const normalizePersianSearchText = (str: string | undefined | null): string => {
+  if (!str) return "";
+  return normalizePersianArabicNumbers(str)
+    .toLowerCase()
+    .replace(/ك/g, 'ک')
+    .replace(/[يى]/g, 'ی')
+    .replace(/ة/g, 'ه')
+    .replace(/ؤ/g, 'و')
+    .replace(/[إأآء]/g, 'ا')
+    .replace(/[^\u0600-\u06FFa-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+};
+
+const parseAdminIds = (raw: string | undefined | null): string[] => {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const parts = String(raw)
+    .replace(/،/g, ',')
+    .replace(/؛/g, ',')
+    .split(/[,;\s\r\n]+/)
+    .map(x => x.trim())
+    .filter(Boolean);
+  for (const part of parts) {
+    const key = part.toLowerCase().replace(/^@/, '');
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(part);
+  }
+  return out;
+};
+
+const formatAdminIds = (ids: string[]): string => parseAdminIds(ids.join(', ')).join(', ');
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<'settings' | 'inventory' | 'customers' | 'rules' | 'backups' | 'system_manager'>('settings');
   const [state, setState] = useState<AppState>({
@@ -153,11 +188,17 @@ export default function App() {
   const [isLoadingDialogs, setIsLoadingDialogs] = useState(false);
   const [dialogSearch, setDialogSearch] = useState('');
 
-  // States for manual product entry
+  // States for manual product entry & inventory search
   const [manualCode, setManualCode] = useState('');
   const [manualName, setManualName] = useState('');
   const [manualStock, setManualStock] = useState('');
   const [isEditing, setIsEditing] = useState(false);
+  const [inventorySearch, setInventorySearch] = useState('');
+  const [inventoryStockFilter, setInventoryStockFilter] = useState<'ALL' | 'IN_STOCK' | 'ZERO_STOCK'>('ALL');
+
+  // States for multi-admin manager
+  const [newAdminIdInput, setNewAdminIdInput] = useState('');
+  const [isSavingConfig, setIsSavingConfig] = useState(false);
 
   // States for User Rules (VIP / Blacklist)
   const [ruleTarget, setRuleTarget] = useState('');
@@ -240,8 +281,8 @@ export default function App() {
       let needsRestore = false;
       let restoredConfig = data.config;
 
-      // 1. Auto-restore configuration if container restarted and wiped state on ephemeral container disk
-      if (!data.config?.token || !data.config?.adminId) {
+      // 1. Auto-restore configuration ONLY if server completely lost both token & adminId (ephemeral container restart)
+      if (!data.config?.token && !data.config?.adminId) {
         const backupStr = localStorage.getItem('bot_config_backup');
         if (backupStr) {
           try {
@@ -262,8 +303,8 @@ export default function App() {
             console.error("Failed to restore config backup from localStorage", e);
           }
         }
-      } else {
-        // We have valid server-side config. Store it in localStorage as a backup
+      } else if (data.config?.token || data.config?.adminId) {
+        // Server has valid config; mirror it to localStorage so stale backups never override updates
         localStorage.setItem('bot_config_backup', JSON.stringify(data.config));
       }
 
@@ -852,19 +893,67 @@ export default function App() {
     setJsonFileName('');
   };
 
+  const handleAddAdminId = () => {
+    const incoming = parseAdminIds(newAdminIdInput);
+    if (incoming.length === 0) return;
+    const merged = formatAdminIds([...parseAdminIds(config.adminId), ...incoming]);
+    setConfig(prev => ({ ...prev, adminId: merged }));
+    setNewAdminIdInput('');
+    showMessage(`آیدی مدیر به لیست اضافه شد (${parseAdminIds(merged).length} مدیر). برای اعمال نهایی دکمه «ذخیره تنظیمات» را بزنید.`, 'success');
+  };
+
+  const handleRemoveAdminId = (idToRemove: string) => {
+    const targetKey = idToRemove.toLowerCase().replace(/^@/, '');
+    const remaining = parseAdminIds(config.adminId).filter(
+      item => item.toLowerCase().replace(/^@/, '') !== targetKey
+    );
+    setConfig(prev => ({ ...prev, adminId: formatAdminIds(remaining) }));
+  };
+
   const handleSaveConfig = async () => {
+    if (isSavingConfig) return;
+    setIsSavingConfig(true);
     try {
-      const { userRules: _ignored, ...configPayload } = config as any;
+      const pendingAdmins = parseAdminIds(newAdminIdInput);
+      const mergedAdminId = formatAdminIds([...parseAdminIds(config.adminId), ...pendingAdmins]);
+      const { userRules: _ignored, ...configPayload } = { ...config, adminId: mergedAdminId } as any;
+
       const res = await fetch('/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(configPayload),
       });
       const data = await res.json();
-      await fetchState();
-      showMessage('تنظیمات با موفقیت ذخیره شد!', 'success');
+
+      if (!res.ok || data.success === false) {
+        showMessage(data.error || 'خطا در ذخیره تنظیمات روی سرور!', 'error');
+        return;
+      }
+
+      if (data.config) {
+        setConfig(prev => ({
+          ...prev,
+          ...data.config,
+          adminId: data.config.adminId ?? mergedAdminId,
+        }));
+        setState(prev => ({
+          ...prev,
+          config: data.config,
+          isRunning: typeof data.isRunning === 'boolean' ? data.isRunning : prev.isRunning,
+        }));
+        localStorage.setItem('bot_config_backup', JSON.stringify(data.config));
+      } else {
+        setConfig(prev => ({ ...prev, adminId: mergedAdminId }));
+        await fetchState(false);
+      }
+
+      setNewAdminIdInput('');
+      const adminCount = parseAdminIds(data.config?.adminId ?? mergedAdminId).length;
+      showMessage(`تنظیمات با موفقیت ذخیره شد! (${adminCount} مدیر فعال)`, 'success');
     } catch (err) {
-      showMessage('خطا در ذخیره تنظیمات', 'error');
+      showMessage('خطا در برقراری ارتباط با سرور برای ذخیره تنظیمات', 'error');
+    } finally {
+      setIsSavingConfig(false);
     }
   };
 
@@ -1352,7 +1441,7 @@ export default function App() {
               <h2 className="text-lg font-bold mb-6 text-gray-800">تنظیمات و پیکربندی ربات</h2>
               
               <div className="space-y-6 max-w-2xl">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <div className="space-y-6">
                   <div>
                     <label className="block text-sm font-medium text-gray-700 mb-2">توکن ربات (Bot Token)</label>
                     <input 
@@ -1365,16 +1454,72 @@ export default function App() {
                     <p className="mt-2 text-xs text-gray-500">این توکن را از BotFather@ در تلگرام دریافت کنید.</p>
                   </div>
 
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-2">آیدی عددی مدیر (Admin Chat ID)</label>
-                    <input 
-                      type="text"
-                      value={config.adminId}
-                      onChange={e => setConfig({...config, adminId: e.target.value})}
-                      placeholder="12345678"
-                      className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all text-left font-mono"
-                    />
-                    <p className="mt-2 text-xs text-gray-500">برای پیدا کردن آیدی خود، از ربات userinfobot@ استفاده کنید. درخواست سفارشات به این آیدی ارسال می‌شود.</p>
+                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-sm font-bold text-gray-800 flex items-center gap-1.5">
+                        <Users size={16} className="text-blue-600" />
+                        مدیران ربات (پشتیبانی همزمان از چند ادمین)
+                      </label>
+                      <span className="text-xs font-bold px-2 py-0.5 rounded bg-blue-100 text-blue-700">
+                        {parseAdminIds(config.adminId).length} مدیر
+                      </span>
+                    </div>
+
+                    {parseAdminIds(config.adminId).length > 0 ? (
+                      <div className="flex flex-wrap gap-2">
+                        {parseAdminIds(config.adminId).map(adm => (
+                          <span
+                            key={adm}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-white border border-blue-200 text-gray-800 rounded-lg text-xs font-mono shadow-xs"
+                            dir="ltr"
+                          >
+                            <ShieldCheck size={14} className="text-green-600 shrink-0" />
+                            <span>{adm}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveAdminId(adm)}
+                              className="text-red-500 hover:text-red-700 font-bold mr-1 cursor-pointer"
+                              title="حذف این مدیر"
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                        هنوز مدیری ثبت نشده است. حداقل یک آیدی عددی یا @username وارد کنید.
+                      </p>
+                    )}
+
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={newAdminIdInput}
+                        onChange={e => setNewAdminIdInput(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleAddAdminId();
+                          }
+                        }}
+                        placeholder="آیدی عددی یا @username (مثلاً: 123456789 یا 123456, 987654)"
+                        className="flex-1 px-3 py-2 border border-gray-300 rounded-lg bg-white focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-left font-mono text-sm"
+                        dir="ltr"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleAddAdminId}
+                        className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer shrink-0"
+                      >
+                        <Plus size={16} />
+                        افزودن مدیر
+                      </button>
+                    </div>
+
+                    <p className="text-xs text-gray-500 leading-relaxed">
+                      می‌توانید چند نفر (۲، ۳ نفر یا بیشتر) را همزمان با کاما (<code className="bg-white px-1 rounded border border-gray-200">,</code>) یا دکمه «افزودن مدیر» اضافه کنید تا همگی به پنل ربات دسترسی داشته باشند و اعلان‌های سفارش را دریافت کنند. پس از تغییر حتماً دکمه <b>«ذخیره تنظیمات»</b> را بزنید.
+                    </p>
                   </div>
                 </div>
 
@@ -1988,10 +2133,11 @@ export default function App() {
                 <div className="pt-4 border-t border-gray-100 flex items-center justify-between">
                   <button 
                     onClick={handleSaveConfig}
-                    className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-6 py-2.5 rounded-lg font-bold transition-all shadow-sm cursor-pointer"
+                    disabled={isSavingConfig}
+                    className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white px-6 py-2.5 rounded-lg font-bold transition-all shadow-sm cursor-pointer"
                   >
                     <Save size={18} />
-                    ذخیره تنظیمات
+                    {isSavingConfig ? 'در حال ذخیره...' : 'ذخیره تنظیمات'}
                   </button>
                 </div>
               </div>
@@ -2508,66 +2654,176 @@ export default function App() {
                 </form>
               </div>
 
-              {/* Inventory Table List */}
-              <div className="border border-gray-200 rounded-xl overflow-hidden shadow-sm">
-                <div className="p-4 bg-gray-50 border-b border-gray-200">
-                  <h4 className="font-bold text-sm text-gray-800">لیست کل کالاهای تعریف شده</h4>
-                </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-right">
-                    <thead className="bg-gray-50 text-gray-600 text-xs border-b border-gray-200">
-                      <tr>
-                        <th className="px-6 py-3 font-medium">کد کالا</th>
-                        <th className="px-6 py-3 font-medium">نام کالا</th>
-                        <th className="px-6 py-3 font-medium">موجودی</th>
-                        <th className="px-6 py-3 font-medium">وضعیت</th>
-                        <th className="px-6 py-3 font-medium text-center">عملیات</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-gray-100 text-sm">
-                    {state?.inventory && state.inventory.length > 0 ? (
-                      state.inventory.map((item, idx) => (
-                        <tr key={idx} className="hover:bg-gray-50 transition-colors">
-                          <td className="px-6 py-4 font-mono text-gray-600">{item.code}</td>
-                          <td className="px-6 py-4 font-medium">{item.name}</td>
-                          <td className="px-6 py-4">{item.stock}</td>
-                          <td className="px-6 py-4">
-                            {item.stock > 0 
-                              ? <span className="inline-flex items-center px-2 py-1 rounded-md text-xs font-medium bg-green-50 text-green-700 border border-green-200">موجود</span>
-                              : <span className="inline-flex items-center px-2 py-1 rounded-md text-xs font-medium bg-red-50 text-red-700 border border-red-200">ناموجود</span>
-                            }
-                          </td>
-                          <td className="px-6 py-4 text-center">
-                            <div className="inline-flex gap-2">
-                              <button 
-                                onClick={() => handleSelectForEdit(item)}
-                                className="p-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors shadow-xs cursor-pointer"
-                                title="ویرایش کالا"
-                              >
-                                <Edit size={16} />
-                              </button>
-                              <button 
-                                onClick={() => handleDeleteItem(item.code)}
-                                className="p-2 bg-red-600 hover:bg-red-700 text-white rounded-lg transition-colors shadow-xs cursor-pointer"
-                                title="حذف کالا"
-                              >
-                                <Trash size={16} />
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))
-                    ) : (
-                      <tr>
-                        <td colSpan={5} className="px-6 py-12 text-center text-gray-500">
-                          هیچ کالایی در سیستم ثبت نشده است. کالاها را به صورت دستی ثبت کنید یا فایل اکسل خود را آپلود کنید.
-                        </td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </div>
+              {/* Inventory Table List with Live Search */}
+              {(() => {
+                const allInventory = state?.inventory || [];
+                const qRaw = inventorySearch.trim();
+                const qNorm = normalizePersianSearchText(qRaw);
+                const qDigits = normalizePersianArabicNumbers(qRaw).toLowerCase();
+                const qSan = sanitizeCode(qRaw);
+
+                const inStockCount = allInventory.filter(it => Number(it.stock ?? 0) > 0).length;
+                const zeroStockCount = allInventory.filter(it => Number(it.stock ?? 0) <= 0).length;
+
+                const filteredInventory = allInventory.filter(item => {
+                  const stockNum = Number(item.stock ?? 0);
+                  if (inventoryStockFilter === 'IN_STOCK' && stockNum <= 0) return false;
+                  if (inventoryStockFilter === 'ZERO_STOCK' && stockNum > 0) return false;
+                  if (!qRaw) return true;
+
+                  const codeRaw = String(item.code || '');
+                  const nameRaw = String(item.name || '');
+                  const codeNorm = normalizePersianSearchText(codeRaw);
+                  const nameNorm = normalizePersianSearchText(nameRaw);
+                  const codeDigits = normalizePersianArabicNumbers(codeRaw).toLowerCase();
+                  const nameDigits = normalizePersianArabicNumbers(nameRaw).toLowerCase();
+                  const codeSan = sanitizeCode(codeRaw);
+                  const nameSan = sanitizeCode(nameRaw);
+
+                  return (
+                    codeDigits.includes(qDigits) ||
+                    nameDigits.includes(qDigits) ||
+                    (qNorm && (codeNorm.includes(qNorm) || nameNorm.includes(qNorm))) ||
+                    (qSan && qSan.length >= 2 && (codeSan.includes(qSan) || nameSan.includes(qSan)))
+                  );
+                });
+
+                return (
+                  <div className="border border-gray-200 rounded-xl overflow-hidden shadow-sm">
+                    <div className="p-4 bg-gray-50 border-b border-gray-200 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <h4 className="font-bold text-sm text-gray-800 flex items-center gap-2">
+                          <List size={17} className="text-blue-600" />
+                          لیست و جستجوی کالاهای ثبت‌شده
+                          <span className="text-xs font-normal text-gray-500">
+                            ({filteredInventory.length} از {allInventory.length} کالا)
+                          </span>
+                        </h4>
+                        <div className="flex rounded-lg border border-gray-200 bg-white p-0.5 text-xs w-fit">
+                          <button
+                            type="button"
+                            onClick={() => setInventoryStockFilter('ALL')}
+                            className={`px-2.5 py-1 rounded-md font-bold transition-all cursor-pointer ${
+                              inventoryStockFilter === 'ALL' ? 'bg-blue-600 text-white' : 'text-gray-600 hover:text-gray-900'
+                            }`}
+                          >
+                            همه ({allInventory.length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setInventoryStockFilter('IN_STOCK')}
+                            className={`px-2.5 py-1 rounded-md font-bold transition-all cursor-pointer ${
+                              inventoryStockFilter === 'IN_STOCK' ? 'bg-green-600 text-white' : 'text-gray-600 hover:text-gray-900'
+                            }`}
+                          >
+                            موجود ({inStockCount})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setInventoryStockFilter('ZERO_STOCK')}
+                            className={`px-2.5 py-1 rounded-md font-bold transition-all cursor-pointer ${
+                              inventoryStockFilter === 'ZERO_STOCK' ? 'bg-amber-500 text-white' : 'text-gray-600 hover:text-gray-900'
+                            }`}
+                          >
+                            صفر ({zeroStockCount})
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="relative flex items-center gap-2">
+                        <div className="relative flex-1">
+                          <Search size={16} className="text-gray-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type="text"
+                            value={inventorySearch}
+                            onChange={e => setInventorySearch(e.target.value)}
+                            placeholder="جستجوی سریع کد کالا (با یا بدون خط تیره) یا نام کالا..."
+                            className="w-full pr-9 pl-4 py-2 border border-gray-300 rounded-lg bg-white focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-sm"
+                          />
+                        </div>
+                        {qRaw && (
+                          <button
+                            type="button"
+                            onClick={() => setInventorySearch('')}
+                            className="px-3 py-2 text-xs font-bold bg-gray-200 hover:bg-gray-300 text-gray-700 rounded-lg transition-all cursor-pointer shrink-0"
+                          >
+                            پاک کردن
+                          </button>
+                        )}
+                      </div>
+
+                      {qRaw && (
+                        <div className={`text-xs font-medium px-3 py-1.5 rounded-lg border ${
+                          filteredInventory.length > 0
+                            ? 'bg-green-50 text-green-700 border-green-200'
+                            : 'bg-red-50 text-red-700 border-red-200'
+                        }`}>
+                          {filteredInventory.length > 0
+                            ? `✅ تعداد ${filteredInventory.length} کالا مطابق با «${qRaw}» در انبار پیدا شد.`
+                            : `❌ کالایی مطابق با «${qRaw}» در لیست انبار ثبت نشده است.`}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-right">
+                        <thead className="bg-gray-50 text-gray-600 text-xs border-b border-gray-200">
+                          <tr>
+                            <th className="px-6 py-3 font-medium">کد کالا</th>
+                            <th className="px-6 py-3 font-medium">نام کالا</th>
+                            <th className="px-6 py-3 font-medium">موجودی</th>
+                            <th className="px-6 py-3 font-medium">وضعیت پایش</th>
+                            <th className="px-6 py-3 font-medium text-center">عملیات</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-gray-100 text-sm">
+                          {filteredInventory.length > 0 ? (
+                            filteredInventory.map((item, idx) => (
+                              <tr key={`${item.code}-${idx}`} className="hover:bg-gray-50 transition-colors">
+                                <td className="px-6 py-4 font-mono text-gray-700" dir="ltr">{item.code}</td>
+                                <td className="px-6 py-4 font-medium">{item.name}</td>
+                                <td className="px-6 py-4 font-bold">{item.stock}</td>
+                                <td className="px-6 py-4">
+                                  {Number(item.stock ?? 0) > 0 
+                                    ? <span className="inline-flex items-center px-2 py-1 rounded-md text-xs font-medium bg-green-50 text-green-700 border border-green-200">موجود / فعال</span>
+                                    : <span className="inline-flex items-center px-2 py-1 rounded-md text-xs font-medium bg-amber-50 text-amber-700 border border-amber-200">موجودی صفر / فعال در پایش</span>
+                                  }
+                                </td>
+                                <td className="px-6 py-4 text-center">
+                                  <div className="inline-flex gap-2">
+                                    <button 
+                                      onClick={() => handleSelectForEdit(item)}
+                                      className="p-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors shadow-xs cursor-pointer"
+                                      title="ویرایش کالا"
+                                    >
+                                      <Edit size={16} />
+                                    </button>
+                                    <button 
+                                      onClick={() => handleDeleteItem(item.code)}
+                                      className="p-2 bg-red-600 hover:bg-red-700 text-white rounded-lg transition-colors shadow-xs cursor-pointer"
+                                      title="حذف کالا"
+                                    >
+                                      <Trash size={16} />
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            ))
+                          ) : (
+                            <tr>
+                              <td colSpan={5} className="px-6 py-12 text-center text-gray-500">
+                                {allInventory.length === 0
+                                  ? 'هیچ کالایی در سیستم ثبت نشده است. کالاها را به صورت دستی ثبت کنید یا فایل اکسل خود را آپلود کنید.'
+                                  : 'نتیجه‌ای با این جستجو یا فیلتر پیدا نشد.'}
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                );
+              })()}
           </div>
         )}
 

@@ -4,6 +4,7 @@ dotenv.config();
 import express from "express";
 import path from "path";
 import fs from "fs";
+import crypto from "crypto";
 import { Telegraf, Markup } from "telegraf";
 import * as XLSX from "xlsx";
 import { TelegramClient, Api } from "telegram";
@@ -502,13 +503,36 @@ function findMatchingInventoryItems(text: string, inventory: InventoryItem[], in
   return Array.from(matchedSet);
 }
 
+function normalizeAdminIdsList(raw: string | undefined | null): string[] {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  const parts = String(raw)
+    .replace(/،/g, ",") // Persian comma
+    .replace(/؛/g, ",") // Persian semicolon
+    .split(/[,;\s\r\n]+/)
+    .map(item => item.trim())
+    .filter(Boolean);
+  for (const part of parts) {
+    const key = part.toLowerCase().replace(/^@/, "");
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    result.push(part);
+  }
+  return result;
+}
+
+function normalizeAdminIdsString(raw: string | undefined | null): string {
+  return normalizeAdminIdsList(raw).join(", ");
+}
+
 const isAdmin = (ctx: any): boolean => {
   try {
     loadState();
     if (!ctx || !ctx.from) return false;
 
-    // Get admin config from state or env
-    const rawAdminConfig = String(state?.config?.adminId || process.env.ADMIN_ID || "").trim();
+    // Get admin config from state (fallback to env ONLY if state has no admin configured)
+    const rawAdminConfig = String(state?.config?.adminId || "").trim() || String(process.env.ADMIN_ID || "").trim();
 
     // If no admin is configured at all, allow first user in private chat to claim initial setup
     if (!rawAdminConfig) {
@@ -526,11 +550,9 @@ const isAdmin = (ctx: any): boolean => {
     const fromIdStr = String(ctx.from.id || "").trim().toLowerCase();
     const fromUsername = ctx.from.username ? String(ctx.from.username).trim().toLowerCase().replace(/^@/, '') : "";
 
-    // Parse all configured admin IDs/usernames (separated by comma, semicolon, space, or newline)
-    const adminList = rawAdminConfig
-      .split(/[,;\s\n]+/)
-      .map(item => item.trim().toLowerCase().replace(/^@/, ''))
-      .filter(Boolean);
+    // Parse all configured admin IDs/usernames (supports comma, Persian comma, semicolon, space, newline)
+    const adminList = normalizeAdminIdsList(rawAdminConfig)
+      .map(item => item.toLowerCase().replace(/^@/, ''));
 
     if (adminList.length === 0) return false;
 
@@ -701,17 +723,20 @@ function loadState(force = false) {
             state.groups = saved.groups || [];
             state.isRunning = typeof saved.isRunning === 'boolean' ? saved.isRunning : true;
             
-            // Cache the config if it contains valid values
+            // Cache the config if it contains valid values (always refresh with latest persisted file values)
             if (state.config.token || state.config.adminId) {
+              if (state.config.adminId) {
+                state.config.adminId = normalizeAdminIdsString(state.config.adminId);
+              }
               lastKnownValidConfig = {
                 token: state.config.token || lastKnownValidConfig.token,
                 adminId: state.config.adminId || lastKnownValidConfig.adminId,
-                groupId: state.config.groupId || lastKnownValidConfig.groupId,
-                customerMessage: state.config.customerMessage || lastKnownValidConfig.customerMessage,
+                groupId: state.config.groupId !== undefined ? state.config.groupId : lastKnownValidConfig.groupId,
+                customerMessage: state.config.customerMessage !== undefined ? state.config.customerMessage : lastKnownValidConfig.customerMessage,
                 groupAccess: state.config.groupAccess || lastKnownValidConfig.groupAccess,
                 botEnabled: typeof state.config.botEnabled === "boolean" ? state.config.botEnabled : lastKnownValidConfig.botEnabled,
                 disableCustomerPm: typeof state.config.disableCustomerPm === "boolean" ? state.config.disableCustomerPm : lastKnownValidConfig.disableCustomerPm,
-                proxyUrl: state.config.proxyUrl || lastKnownValidConfig.proxyUrl || process.env.PROXY_URL || "",
+                proxyUrl: state.config.proxyUrl !== undefined ? state.config.proxyUrl : (lastKnownValidConfig.proxyUrl || process.env.PROXY_URL || ""),
                 userRules: state.config.userRules || lastKnownValidConfig.userRules || [],
               };
             }
@@ -766,26 +791,29 @@ function loadState(force = false) {
     }
   }
 
-  // Fallback to .env variables if not set in state
+  // Fallback to .env variables ONLY if not set in state/files
   if (!state.config.adminId && process.env.ADMIN_ID) {
-    state.config.adminId = process.env.ADMIN_ID;
+    state.config.adminId = normalizeAdminIdsString(process.env.ADMIN_ID);
   }
   if (!state.config.token && process.env.BOT_TOKEN) {
     state.config.token = process.env.BOT_TOKEN;
   }
 
-  // Update last known valid config if we got them from .env fallbacks
-  if (state.config.token || state.config.adminId) {
-    lastKnownValidConfig.token = lastKnownValidConfig.token || state.config.token;
-    lastKnownValidConfig.adminId = lastKnownValidConfig.adminId || state.config.adminId;
-  }
-
-  // Double guard: restore from memory cache if fields got wiped
+  // Double guard: restore from memory cache ONLY if fields are empty on disk/memory
   if (!state.config.token && lastKnownValidConfig.token) {
     state.config.token = lastKnownValidConfig.token;
   }
   if (!state.config.adminId && lastKnownValidConfig.adminId) {
     state.config.adminId = lastKnownValidConfig.adminId;
+  }
+
+  // Sync memory cache with current valid values (do NOT lock onto an old adminId!)
+  if (state.config.token) {
+    lastKnownValidConfig.token = state.config.token;
+  }
+  if (state.config.adminId) {
+    state.config.adminId = normalizeAdminIdsString(state.config.adminId);
+    lastKnownValidConfig.adminId = state.config.adminId;
   }
 
   isLoaded = true;
@@ -795,7 +823,7 @@ function loadState(force = false) {
 // Initial load
 loadState(true);
 
-function saveState() {
+function saveState(options?: { allowAdminUpdate?: boolean }): boolean {
   invalidateInventoryIndex();
   // Guard against saving an empty config if we previously had a valid one in memory
   if (!state.config.token && !state.config.adminId) {
@@ -804,16 +832,36 @@ function saveState() {
       state.config = { ...state.config, ...lastKnownValidConfig };
     } else {
       console.warn("[State Save] Both token and adminId are empty, skipping save to avoid corrupting file.");
-      return;
+      return false;
     }
   }
 
-  // If one of them became empty but we had it in memory, restore it to be completely safe
+  // Normalize adminId before saving
+  if (state.config.adminId !== undefined) {
+    state.config.adminId = normalizeAdminIdsString(state.config.adminId);
+  }
+
+  // If one of them became empty unintentionally, restore it from memory
   if (!state.config.token && lastKnownValidConfig.token) {
     state.config.token = lastKnownValidConfig.token;
   }
-  if (!state.config.adminId && lastKnownValidConfig.adminId) {
+  if (!state.config.adminId && lastKnownValidConfig.adminId && !options?.allowAdminUpdate) {
     state.config.adminId = lastKnownValidConfig.adminId;
+  }
+
+  // Refresh in-memory valid config cache so future loadState() NEVER reverts to an older adminId/token!
+  if (state.config.token || state.config.adminId) {
+    lastKnownValidConfig = {
+      token: state.config.token || "",
+      adminId: state.config.adminId || "",
+      groupId: state.config.groupId || "",
+      customerMessage: state.config.customerMessage || "",
+      groupAccess: state.config.groupAccess || "all",
+      botEnabled: typeof state.config.botEnabled === "boolean" ? state.config.botEnabled : true,
+      disableCustomerPm: typeof state.config.disableCustomerPm === "boolean" ? state.config.disableCustomerPm : false,
+      proxyUrl: state.config.proxyUrl || "",
+      userRules: state.config.userRules || [],
+    };
   }
 
   try {
@@ -840,14 +888,20 @@ function saveState() {
       const stat = fs.statSync(DATA_FILE);
       lastLoadedMtime = stat.mtimeMs;
     } catch (e) {}
-
+    return true;
   } catch (e) {
     console.error("[State Save] Failed to save state atomically:", e);
     // Fallback to direct write if renameSync fails
     try {
       fs.writeFileSync(DATA_FILE, JSON.stringify(state, null, 2), "utf-8");
+      try {
+        const stat = fs.statSync(DATA_FILE);
+        lastLoadedMtime = stat.mtimeMs;
+      } catch (_) {}
+      return true;
     } catch (err) {
       console.error("[State Save] Direct write fallback also failed:", err);
+      return false;
     }
   }
 }
@@ -1067,8 +1121,10 @@ let userbotIsPolling = false;
 let userbotPollFloodUntil = 0;
 let userbotLastHealthOkAt = 0;
 let userbotLastGetStateAt = 0;
+let userbotLastMatchAt = 0;
 let userbotLastDialogRetryAt = 0;
 let userbotReconnectingSince = 0;
+let userbotTransportDownSince = 0;
 let userbotConsecutiveHealthFailures = 0;
 let userbotStartPromise: Promise<boolean> | null = null;
 let userbotActiveSessionFingerprint = "";
@@ -1173,12 +1229,64 @@ function pruneProcessedUserbotMessages() {
 }
 
 function getAdminChatIds(): string[] {
-  const raw = String(state?.config?.adminId || process.env.ADMIN_ID || "").trim();
-  if (!raw) return [];
-  return raw
-    .split(/[,;\s\n]+/)
-    .map(x => x.trim())
-    .filter(Boolean);
+  const raw = String(state?.config?.adminId || "").trim() || String(process.env.ADMIN_ID || "").trim();
+  return normalizeAdminIdsList(raw);
+}
+
+// Send a message (and optional forwarded message) to ALL configured admins safely.
+// One invalid/unreachable admin ID NEVER blocks delivery to the other admins.
+async function notifyAdminsByBotSafe(
+  text: string,
+  options: { parse_mode?: "HTML" | "Markdown" } = { parse_mode: "HTML" },
+  forwardFromChatId?: number | string,
+  forwardMessageId?: number
+): Promise<boolean> {
+  if (!bot) return false;
+  const adminIds = getAdminChatIds();
+  if (adminIds.length === 0) return false;
+
+  const isHtml = options.parse_mode === "HTML";
+  const chunks = isHtml ? splitTelegramHtmlMessage(text, 3850) : [text];
+  let deliveredAny = false;
+
+  for (const adminId of adminIds) {
+    try {
+      for (const chunk of chunks) {
+        try {
+          await withTimeout(
+            bot.telegram.sendMessage(adminId, chunk, options),
+            10000,
+            "bot.sendMessage(admin)"
+          );
+        } catch (sendErr: any) {
+          const errStr = String(sendErr?.message || sendErr || "");
+          if (errStr.includes("can't parse entities")) {
+            const plain = isHtml ? chunk.replace(/<[^>]+>/g, "") : chunk;
+            await withTimeout(bot.telegram.sendMessage(adminId, plain), 10000, "bot.sendMessage(admin.plain)");
+          } else {
+            throw sendErr;
+          }
+        }
+      }
+      deliveredAny = true;
+    } catch (err) {
+      console.error(`Failed to notify admin ${adminId} via main Bot:`, err);
+    }
+
+    if (forwardFromChatId !== undefined && forwardMessageId) {
+      try {
+        await withTimeout(
+          bot.telegram.forwardMessage(adminId, forwardFromChatId, forwardMessageId),
+          8000,
+          "bot.forwardMessage(admin)"
+        );
+      } catch (fe) {
+        console.warn(`Could not forward message to admin ${adminId}:`, fe);
+      }
+    }
+  }
+
+  return deliveredAny;
 }
 
 function splitTelegramHtmlMessage(html: string, maxLen = 3850): string[] {
@@ -1214,43 +1322,16 @@ async function notifyAdminsSafe(htmlMsg: string): Promise<boolean> {
   if (adminIds.length === 0) return false;
 
   const chunks = splitTelegramHtmlMessage(htmlMsg, 3850);
-  let deliveredAny = false;
+  let deliveredAny = await notifyAdminsByBotSafe(htmlMsg, { parse_mode: "HTML" });
 
-  if (bot) {
-    for (const adminId of adminIds) {
-      try {
-        for (const chunk of chunks) {
-          try {
-            await withTimeout(
-              bot.telegram.sendMessage(adminId, chunk, { parse_mode: "HTML" }),
-              10000,
-              "bot.sendMessage(admin)"
-            );
-          } catch (htmlErr: any) {
-            const errStr = String(htmlErr?.message || htmlErr || "");
-            if (errStr.includes("can't parse entities")) {
-              const plain = chunk.replace(/<[^>]+>/g, "");
-              await withTimeout(bot.telegram.sendMessage(adminId, plain), 10000, "bot.sendMessage(plain)");
-            } else {
-              throw htmlErr;
-            }
-          }
-        }
-        deliveredAny = true;
-      } catch (notifyErr) {
-        console.error(`Failed to notify admin ${adminId} via main Bot:`, notifyErr);
-      }
-    }
-  }
-
-  // Fallback: Notify admin directly via Userbot PV if main bot failed or isn't running
+  // Fallback: Notify admins directly via Userbot PV if main bot failed or isn't running
   if (!deliveredAny && userbotClient?.connected) {
-    const primaryTarget = (botMe && botMe.username) ? botMe.username : adminIds[0];
-    if (primaryTarget) {
+    const targets = botMe?.username ? [botMe.username] : adminIds;
+    for (const target of targets) {
       try {
         for (const chunk of chunks) {
           await withTimeout(
-            userbotClient.sendMessage(primaryTarget, {
+            userbotClient.sendMessage(target, {
               message: chunk,
               parseMode: "html"
             }),
@@ -1260,7 +1341,7 @@ async function notifyAdminsSafe(htmlMsg: string): Promise<boolean> {
         }
         deliveredAny = true;
       } catch (uErr) {
-        console.error("Failed to notify admin via Userbot client:", uErr);
+        console.error(`Failed to notify admin ${target} via Userbot client:`, uErr);
       }
     }
   }
@@ -1625,6 +1706,7 @@ async function processUserbotMessage(
       } catch (e) {}
     }
 
+    userbotLastMatchAt = Date.now();
     console.log(`[Userbot:${source}] Matched ${availableItems.length} item(s) in "${chatTitle}" (${chatIdStr}) msg#${msgId}`);
 
     let adminNotifyMsg = `📥 <b>ثبت درخواست خرید جدید از طریق ربات کاربر (سلف)!</b>\n\n`;
@@ -1926,7 +2008,8 @@ async function pollSingleUserbotGroup(client: TelegramClient, normChatId: string
       userbotWatchedPollQueue = userbotWatchedPollQueue.filter(id => id !== normChatId);
       return;
     }
-    userbotConsecutiveHealthFailures++;
+    // Do NOT increment global health failure counter for a single group's timeout/error
+    // when the live real-time socket & GetState heartbeat may still be completely healthy.
     console.warn(`[Userbot] Catch-up poll error for "${meta.title}" (${normChatId}): ${errMsg}`);
   }
 }
@@ -1985,9 +2068,19 @@ function isUserbotTransportHealthy(client: TelegramClient | null): boolean {
   if (!client || !client.connected) return false;
   const sender: any = (client as any)._sender;
   if (!sender) return true;
+
+  // Give GramJS internal autoReconnect a 60s grace window instead of instantly destroying the socket!
   if (sender._connection && sender._connection._connected === false) {
-    return false;
+    if (!userbotTransportDownSince) {
+      userbotTransportDownSince = Date.now();
+    }
+    if (Date.now() - userbotTransportDownSince > 60_000) {
+      return false;
+    }
+  } else {
+    userbotTransportDownSince = 0;
   }
+
   if (sender.isReconnecting) {
     if (!userbotReconnectingSince) {
       userbotReconnectingSince = Date.now();
@@ -2009,6 +2102,7 @@ async function stopUserbot(clearSessionState = false) {
   }
   pendingChannelCatchUps.clear();
   userbotReconnectingSince = 0;
+  userbotTransportDownSince = 0;
 
   const oldClient = userbotClient;
   userbotClient = null;
@@ -2074,43 +2168,16 @@ async function startUserbot(): Promise<boolean> {
         }
       );
 
-      await withTimeout(client.connect(), 20000, "userbot.connect");
-      if (!client.connected) {
-        throw new Error("GramJS connect() returned without active connection.");
-      }
-
-      // Initialize MTProto session state & verify auth so Telegram actively pushes updates
-      await withTimeout(client.getMe(), 15000, "userbot.getMe");
-      await withTimeout(client.invoke(new Api.updates.GetState()), 10000, "userbot.GetState").catch(() => {});
-
-      userbotClient = client;
-      userbotActiveSessionFingerprint = newFingerprint;
-      const now = Date.now();
-      userbotLastHealthOkAt = now;
-      userbotLastGetStateAt = now;
-      userbotReconnectingSince = 0;
-      userbotConsecutiveHealthFailures = 0;
-
-      // Preload dialogs to warm _entityCache (accessHashes) & initialize watched groups
-      try {
-        await fetchUserbotDialogsCached(true);
-      } catch (dlgErr: any) {
-        console.warn("[Userbot] Initial dialog preload warning:", dlgErr?.message || dlgErr);
-      }
-      await refreshWatchedGroupsFromConfig(client);
-
-      // 1. Real-time push message handler
+      // Attach real-time push & Raw handlers BEFORE connecting / slow dialog preloads
+      // so NO live messages arriving during startup are ever dropped!
       client.addEventHandler(async (event: any) => {
         userbotLastHealthOkAt = Date.now();
         userbotConsecutiveHealthFailures = 0;
+        userbotTransportDownSince = 0;
         if (!event?.message) return;
         await processUserbotMessage(event.message, "realtime");
       }, new NewMessage({}));
 
-      // 2. Raw update handler:
-      //    - Catches UpdateChannelTooLong (which GramJS ignores natively!)
-      //    - Catches NewSessionCreated after internal GramJS TCP reconnect and immediately
-      //      calls updates.GetState() so Telegram NEVER stops pushing group updates!
       client.addEventHandler((update: any) => {
         if (!update) return;
         const cls = update.className || "";
@@ -2123,11 +2190,13 @@ async function startUserbot(): Promise<boolean> {
         ) {
           userbotLastHealthOkAt = Date.now();
           userbotConsecutiveHealthFailures = 0;
+          userbotTransportDownSince = 0;
         }
         if (cls === "NewSessionCreated" || cls === "UpdateConnectionState") {
           const isConnectedState = cls === "NewSessionCreated" || update.state === 1;
           if (isConnectedState && userbotClient === client && client?.connected) {
             userbotReconnectingSince = 0;
+            userbotTransportDownSince = 0;
             withTimeout(client.invoke(new Api.updates.GetState()), 10000, "raw.GetStateOnReconnect")
               .then(() => {
                 userbotLastGetStateAt = Date.now();
@@ -2151,7 +2220,33 @@ async function startUserbot(): Promise<boolean> {
         }
       }, new Raw({}));
 
-      // 3. Start gentle, flood-safe catch-up poller (1 group per ~40s + instant UpdateChannelTooLong)
+      await withTimeout(client.connect(), 20000, "userbot.connect");
+      if (!client.connected) {
+        throw new Error("GramJS connect() returned without active connection.");
+      }
+
+      // Initialize MTProto session state & verify auth so Telegram actively pushes updates
+      await withTimeout(client.getMe(), 15000, "userbot.getMe");
+      await withTimeout(client.invoke(new Api.updates.GetState()), 10000, "userbot.GetState").catch(() => {});
+
+      userbotClient = client;
+      userbotActiveSessionFingerprint = newFingerprint;
+      const now = Date.now();
+      userbotLastHealthOkAt = now;
+      userbotLastGetStateAt = now;
+      userbotReconnectingSince = 0;
+      userbotTransportDownSince = 0;
+      userbotConsecutiveHealthFailures = 0;
+
+      // Preload dialogs to warm _entityCache (accessHashes) & initialize watched groups
+      try {
+        await fetchUserbotDialogsCached(true);
+      } catch (dlgErr: any) {
+        console.warn("[Userbot] Initial dialog preload warning:", dlgErr?.message || dlgErr);
+      }
+      await refreshWatchedGroupsFromConfig(client);
+
+      // Start gentle, flood-safe catch-up poller (1 group per ~40s + instant UpdateChannelTooLong)
       userbotPollerInterval = setInterval(() => {
         runUserbotCatchUpCycle().catch(() => {});
       }, USERBOT_POLL_INTERVAL_MS);
@@ -2184,6 +2279,133 @@ async function startUserbot(): Promise<boolean> {
   return userbotStartPromise;
 }
 
+const inventoryCallbackTokenMap = new Map<string, string>();
+
+function makeInventoryCallbackToken(code: string): string {
+  const raw = String(code || "");
+  // Telegram inline button callback_data hard limit is 64 UTF-8 bytes
+  if (Buffer.byteLength(`inv_addstock_${raw}`, "utf8") <= 64 && /^[\x20-\x7E]+$/.test(raw)) {
+    return raw;
+  }
+  const hash = crypto.createHash("sha1").update(raw).digest("hex").slice(0, 12);
+  const token = `h:${hash}`;
+  inventoryCallbackTokenMap.set(token, raw);
+  if (inventoryCallbackTokenMap.size > 5000) {
+    const firstKey = inventoryCallbackTokenMap.keys().next().value;
+    if (firstKey) inventoryCallbackTokenMap.delete(firstKey);
+  }
+  return token;
+}
+
+function resolveInventoryCallbackToken(token: string): string {
+  if (token.startsWith("h:")) {
+    const found = inventoryCallbackTokenMap.get(token);
+    if (found) return found;
+    const hash = token.slice(2);
+    const matched = state.inventory.find(item =>
+      crypto.createHash("sha1").update(String(item.code || "")).digest("hex").slice(0, 12) === hash
+    );
+    if (matched) return String(matched.code);
+  }
+  return token;
+}
+
+function searchInventoryItems(queryRaw: string): InventoryItem[] {
+  const q = String(queryRaw || "").trim();
+  if (!q) return [];
+  const qNorm = normalizePersianPhrase(q);
+  const qSanitized = sanitizeCode(q);
+  const qLowerDigits = normalizePersianArabicNumbers(q).toLowerCase();
+
+  const exactMatches: InventoryItem[] = [];
+  const partialMatches: InventoryItem[] = [];
+
+  for (const item of state.inventory || []) {
+    const codeRaw = String(item.code || "");
+    const nameRaw = String(item.name || "");
+    const codeSan = sanitizeCode(codeRaw);
+    const codeNorm = normalizePersianPhrase(codeRaw);
+    const nameNorm = normalizePersianPhrase(nameRaw);
+    const codeDigits = normalizePersianArabicNumbers(codeRaw).toLowerCase();
+    const nameDigits = normalizePersianArabicNumbers(nameRaw).toLowerCase();
+    const nameSan = sanitizeCode(nameRaw);
+
+    const isExact =
+      (qSanitized && codeSan && codeSan === qSanitized) ||
+      (qNorm && codeNorm && codeNorm === qNorm);
+
+    if (isExact) {
+      exactMatches.push(item);
+      continue;
+    }
+
+    const isPartial =
+      (qLowerDigits && (codeDigits.includes(qLowerDigits) || nameDigits.includes(qLowerDigits))) ||
+      (qNorm && (codeNorm.includes(qNorm) || nameNorm.includes(qNorm))) ||
+      (qSanitized && qSanitized.length >= 2 && (codeSan.includes(qSanitized) || nameSan.includes(qSanitized)));
+
+    if (isPartial) {
+      partialMatches.push(item);
+    }
+  }
+
+  return [...exactMatches, ...partialMatches];
+}
+
+async function sendInventorySearchResults(ctx: any, queryRaw: string, mode: "search" | "delete" = "search") {
+  const allMatches = searchInventoryItems(queryRaw);
+  const results = allMatches.slice(0, 20);
+  const totalInventory = (state.inventory || []).length;
+
+  if (results.length === 0) {
+    return ctx.reply(
+      `❌ <b>کالایی با مشخصات «${escapeHtml(queryRaw)}» در انبار یافت نشد.</b>\n\n` +
+      `📊 کل کالاهای ثبت‌شده در سیستم: <b>${totalInventory}</b> مورد\n` +
+      `💡 می‌توانید بخشی از کد (حتی بدون خط تیره) یا بخشی از نام کالا را دوباره جستجو کنید.`,
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [[{ text: "🔎 جستجوی مجدد", callback_data: "action_search_product", style: "primary" }]]
+        }
+      }
+    );
+  }
+
+  let replyText = mode === "delete"
+    ? `🗑️ <b>نتایج یافت‌شده برای حذف «${escapeHtml(queryRaw)}»</b> (${allMatches.length} مورد):\n\n`
+    : `✅ <b>این کالا در انبار موجود/ثبت شده است!</b>\n🔎 نتایج برای «${escapeHtml(queryRaw)}» (${allMatches.length} مورد${allMatches.length > 20 ? " — نمایش ۲۰ تای اول" : ""}):\n\n`;
+
+  const buttons: any[][] = [];
+  for (const item of results) {
+    const stockNum = Number(item.stock ?? 0);
+    const stockBadge = stockNum > 0
+      ? `<b>${escapeHtml(String(item.stock))}</b> (موجود)`
+      : `<b>0</b> (فعال در پایش ✅)`;
+    replyText += `🔹 <b>کد:</b> <code>${escapeHtml(item.code)}</code>\n`;
+    replyText += `📝 <b>نام:</b> ${escapeHtml(item.name || "بدون نام")}\n`;
+    replyText += `📦 <b>موجودی:</b> ${stockBadge}\n\n`;
+
+    const tok = makeInventoryCallbackToken(String(item.code));
+    const shortLabel = String(item.code).slice(0, 14);
+    if (mode === "delete") {
+      buttons.push([{ text: `🗑️ حذف قطعی ${shortLabel}`, callback_data: `inv_del_${tok}`, style: "danger" }]);
+    } else {
+      buttons.push([
+        { text: `🗑️ حذف ${shortLabel}`, callback_data: `inv_del_${tok}`, style: "danger" },
+        { text: `✏️ ویرایش`, callback_data: `inv_edit_${tok}`, style: "primary" },
+        { text: `➕ موجودی`, callback_data: `inv_addstock_${tok}`, style: "success" }
+      ]);
+    }
+  }
+
+  buttons.push([{ text: "🔎 جستجوی کالای دیگر", callback_data: "action_search_product", style: "primary" }]);
+
+  return ctx.reply(replyText, {
+    parse_mode: "HTML",
+    reply_markup: { inline_keyboard: buttons }
+  });
+}
+
 const showInventoryPage = async (ctx: any, page: number, isEdit = false) => {
   const itemsPerPage = 10;
   const totalItems = state.inventory.length;
@@ -2202,19 +2424,24 @@ const showInventoryPage = async (ctx: any, page: number, isEdit = false) => {
     return ctx.reply(emptyMsg);
   }
 
-  let text = `📦 *لیست کالاهای موجود* (صفحه ${safePage + 1} از ${totalPages})\n\n`;
+  let text = `📦 <b>لیست کالاهای ثبت‌شده</b> (${totalItems} مورد — صفحه ${safePage + 1} از ${totalPages})\n\n`;
   const buttons: any[][] = [];
 
   items.forEach((item) => {
-    text += `🔹 *کد:* \`${item.code}\`\n`;
-    text += `📝 *نام:* ${item.name}\n`;
-    text += `📦 *موجودی:* ${item.stock}\n\n`;
+    const stockNum = Number(item.stock ?? 0);
+    const stockBadge = stockNum > 0
+      ? `<b>${escapeHtml(String(item.stock))}</b>`
+      : `<b>0</b> (فعال در پایش)`;
+    text += `🔹 <b>کد:</b> <code>${escapeHtml(item.code)}</code>\n`;
+    text += `📝 <b>نام:</b> ${escapeHtml(item.name || "بدون نام")}\n`;
+    text += `📦 <b>موجودی:</b> ${stockBadge}\n\n`;
     
-    // Add inline buttons for this item with style fields (Telegram Bot API 9.4+)
+    const tok = makeInventoryCallbackToken(String(item.code));
+    const shortLabel = String(item.code).slice(0, 14);
     buttons.push([
-      { text: `🗑️ حذف ${item.code}`, callback_data: `inv_del_${item.code}`, style: 'danger' },
-      { text: `✏️ ویرایش ${item.code}`, callback_data: `inv_edit_${item.code}`, style: 'primary' },
-      { text: `➕ موجودی ${item.code}`, callback_data: `inv_addstock_${item.code}`, style: 'success' }
+      { text: `🗑️ حذف ${shortLabel}`, callback_data: `inv_del_${tok}`, style: 'danger' },
+      { text: `✏️ ویرایش`, callback_data: `inv_edit_${tok}`, style: 'primary' },
+      { text: `➕ موجودی`, callback_data: `inv_addstock_${tok}`, style: 'success' }
     ]);
   });
 
@@ -2234,7 +2461,7 @@ const showInventoryPage = async (ctx: any, page: number, isEdit = false) => {
   buttons.push([{ text: "🔍 جستجوی سریع کالا", callback_data: "action_search_product", style: 'primary' }]);
 
   const replyOptions = {
-    parse_mode: 'Markdown',
+    parse_mode: 'HTML' as const,
     reply_markup: { inline_keyboard: buttons }
   };
 
@@ -2253,12 +2480,15 @@ const showInventoryPage = async (ctx: any, page: number, isEdit = false) => {
 
 async function startBot() {
   if (bot) {
+    const oldBot = bot;
+    bot = null;
     try {
-      bot.stop();
+      oldBot.stop();
     } catch (e) {}
+    await new Promise(resolve => setTimeout(resolve, 600));
   }
 
-  if (!state.config.token || !state.config.adminId) {
+  if (!state.config.token || getAdminChatIds().length === 0) {
     state.isRunning = false;
     saveState();
     return false;
@@ -2284,6 +2514,7 @@ async function startBot() {
       // Set commands specifically only in the private chat scopes so they don't show up in groups
       const adminCommands = [
         { command: 'start', description: '🏠 شروع و پنل مدیریت' },
+        { command: 'search', description: '🔎 جستجوی سریع کالا در انبار' },
         { command: 'settings', description: '⚙️ تنظیمات ربات' },
         { command: 'rules', description: '👥 اشخاص و قوانین مانیتورینگ' },
         { command: 'backup', description: '💾 پشتیبان‌گیری و بازگردانی' },
@@ -2731,10 +2962,10 @@ async function startBot() {
 
     bot.action(/^inv_del_(.+)$/, async (ctx: any) => {
       if (isAdmin(ctx)) {
-        const code = ctx.match[1];
+        const code = resolveInventoryCallbackToken(ctx.match[1]);
         const querySanitized = sanitizeCode(code);
         const existingItems = state.inventory.filter(item => {
-          return item.code === code || sanitizeCode(item.code) === querySanitized || sanitizeCode(item.name) === querySanitized;
+          return item.code === code || (querySanitized && sanitizeCode(item.code) === querySanitized) || normalizePersianPhrase(item.code) === normalizePersianPhrase(code);
         });
         if (existingItems.length > 0) {
           state.inventory = state.inventory.filter(item => !existingItems.includes(item));
@@ -2752,11 +2983,11 @@ async function startBot() {
 
     bot.action(/^inv_edit_(.+)$/, async (ctx: any) => {
       if (isAdmin(ctx)) {
-        const code = ctx.match[1];
+        const code = resolveInventoryCallbackToken(ctx.match[1]);
         adminSessions[ctx.from.id] = { step: 'awaiting_product_name', data: { code: code } };
         await ctx.answerCbQuery();
-        ctx.reply(`✍️ ویرایش کالای ${code}\n\nلطفاً **نام جدید کالا** را وارد کنید:`, {
-          parse_mode: 'Markdown',
+        ctx.reply(`✍️ ویرایش کالای <code>${escapeHtml(code)}</code>\n\nلطفاً <b>نام جدید کالا</b> را وارد کنید:`, {
+          parse_mode: 'HTML',
           reply_markup: { inline_keyboard: [[{ text: "❌ انصراف", callback_data: "cancel_add_product", style: "danger" }]] }
         });
       }
@@ -2764,11 +2995,11 @@ async function startBot() {
 
     bot.action(/^inv_addstock_(.+)$/, async (ctx: any) => {
       if (isAdmin(ctx)) {
-        const code = ctx.match[1];
+        const code = resolveInventoryCallbackToken(ctx.match[1]);
         adminSessions[ctx.from.id] = { step: 'awaiting_add_stock', data: { code: code } };
         await ctx.answerCbQuery();
-        ctx.reply(`➕ تغییر موجودی کالای ${code}\n\nلطفاً **تعداد موجودی جدید** را به صورت عدد وارد کنید:`, {
-          parse_mode: 'Markdown',
+        ctx.reply(`➕ تغییر موجودی کالای <code>${escapeHtml(code)}</code>\n\nلطفاً <b>تعداد موجودی جدید</b> را به صورت عدد وارد کنید:`, {
+          parse_mode: 'HTML',
           reply_markup: { inline_keyboard: [[{ text: "❌ انصراف", callback_data: "cancel_add_product", style: "danger" }]] }
         });
       }
@@ -2799,6 +3030,20 @@ async function startBot() {
     });
 
     // Commands & Action Menu Routing
+    bot.command(["search", "find"], async (ctx: any) => {
+      if (ctx.chat.type === "private" && isAdmin(ctx)) {
+        const raw = String(ctx.message?.text || "").replace(/^\/(search|find)(@\S+)?\s*/i, "").trim();
+        if (raw) {
+          return sendInventorySearchResults(ctx, raw, "search");
+        }
+        adminSessions[ctx.from.id] = { step: 'awaiting_search_query', data: {} };
+        return ctx.reply("🔎 لطفاً <b>کد</b> یا <b>نام</b> کالا را برای جستجو وارد کنید:\n\n(یا مستقیماً بنویسید: <code>/search 86350</code>)", {
+          parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [[{ text: "❌ انصراف", callback_data: "cancel_add_product", style: "danger" }]] }
+        });
+      }
+    });
+
     bot.command("settings", (ctx: any) => {
       if (ctx.chat.type === "private" && isAdmin(ctx)) {
         showAdminSettingsKeyboard(ctx);
@@ -3350,16 +3595,13 @@ async function startBot() {
 
     // Helper commands to get Group ID or User ID easily
     bot.command(['myid', 'getid', 'groupid', 'id'], async (ctx: any) => {
-      const senderId = String(ctx.from.id);
-      const adminId = state.config.adminId;
-
       if (ctx.chat.type === "private") {
         ctx.reply(`🆔 آیدی عددی شما: \`${ctx.from.id}\``, { parse_mode: 'Markdown' });
         return;
       }
 
-      // In group/supergroup: Only answer if sender is the bot admin to prevent regular members access
-      if (adminId && senderId === adminId) {
+      // In group/supergroup: Only answer if sender is one of the configured bot admins
+      if (isAdmin(ctx)) {
         ctx.reply(
           `👥 *اطلاعات گروه فعلی شما:*\n\n` +
           `🔹 *عنوان گروه:* ${ctx.chat.title || 'بدون نام'}\n` +
@@ -3397,19 +3639,15 @@ async function startBot() {
         }
         saveState();
 
-        // Inform admin about newly joined group ID securely in PV
-        if (state.config.adminId) {
-          try {
-            await bot.telegram.sendMessage(state.config.adminId, 
-              `🔔 *ربات به گروه جدیدی اضافه شد!*\n\n` +
-              `👥 نام گروه: *${grpTitle}*\n` +
-              `🆔 آیدی عددی گروه (Group ID): \`${grpId}\` ${grpUsername ? `\n🔗 یوزرنیم گروه: @${grpUsername}` : ""}\n\n` +
-              `💡 برای اسکن کالاها فقط در این گروه خاص، می‌توانید این آیدی عددی را کپی کرده و در بخش تنظیمات پنل مدیریت ذخیره کنید تا فعال شود.`,
-              { parse_mode: 'Markdown' }
-            );
-          } catch (err) {
-            console.error("Failed to notify admin on new_chat_members", err);
-          }
+        // Inform ALL admins about newly joined group ID securely in PV
+        if (getAdminChatIds().length > 0) {
+          await notifyAdminsByBotSafe(
+            `🔔 <b>ربات به گروه جدیدی اضافه شد!</b>\n\n` +
+            `👥 نام گروه: <b>${escapeHtml(grpTitle)}</b>\n` +
+            `🆔 آیدی عددی گروه (Group ID): <code>${escapeHtml(grpId)}</code>${grpUsername ? `\n🔗 یوزرنیم گروه: @${escapeHtml(grpUsername)}` : ""}\n\n` +
+            `💡 برای اسکن کالاها فقط در این گروه خاص، می‌توانید این آیدی عددی را کپی کرده و در بخش تنظیمات پنل مدیریت ذخیره کنید تا فعال شود.`,
+            { parse_mode: 'HTML' }
+          );
         }
       }
     });
@@ -3706,77 +3944,11 @@ async function startBot() {
               delete adminSessions[ctx.from.id];
               return;
             } else if (session.step === 'awaiting_search_query') {
-              const queryRaw = text.trim();
-              const queryNormalized = normalizePersianArabicNumbers(queryRaw).toLowerCase();
-              const querySanitized = sanitizeCode(queryRaw);
-
-              const results = state.inventory.filter(item => {
-                const codeRaw = String(item.code || "");
-                const codeNormalized = normalizePersianArabicNumbers(codeRaw).toLowerCase();
-                const codeSanitized = sanitizeCode(codeRaw);
-
-                const nameRaw = String(item.name || "");
-                const nameNormalized = normalizePersianArabicNumbers(nameRaw).toLowerCase();
-
-                return codeNormalized.includes(queryNormalized) || 
-                       nameNormalized.includes(queryNormalized) || 
-                       (querySanitized && codeSanitized.includes(querySanitized));
-              }).slice(0, 20);
-
-              if (results.length === 0) {
-                ctx.reply(`❌ کالایی با مشخصات "${queryRaw}" یافت نشد.`);
-              } else {
-                let replyText = `🔎 نتایج جستجو برای "${queryRaw}":\n\n`;
-                const buttons: any[][] = [];
-                results.forEach(item => {
-                  replyText += `🔹 *کد:* \`${item.code}\`\n📝 *نام:* ${item.name}\n📦 *موجودی:* ${item.stock}\n\n`;
-                  buttons.push([
-                    { text: `🗑️ حذف ${item.code}`, callback_data: `inv_del_${item.code}`, style: 'danger' },
-                    { text: `✏️ ویرایش ${item.code}`, callback_data: `inv_edit_${item.code}`, style: 'primary' },
-                    { text: `➕ موجودی ${item.code}`, callback_data: `inv_addstock_${item.code}`, style: 'success' }
-                  ]);
-                });
-                ctx.reply(replyText, {
-                  parse_mode: 'Markdown',
-                  reply_markup: { inline_keyboard: buttons }
-                });
-              }
+              await sendInventorySearchResults(ctx, text.trim(), "search");
               delete adminSessions[ctx.from.id];
               return;
             } else if (session.step === 'awaiting_delete_search') {
-              const queryRaw = text.trim();
-              const queryNormalized = normalizePersianArabicNumbers(queryRaw).toLowerCase();
-              const querySanitized = sanitizeCode(queryRaw);
-
-              const results = state.inventory.filter(item => {
-                const codeRaw = String(item.code || "");
-                const codeNormalized = normalizePersianArabicNumbers(codeRaw).toLowerCase();
-                const codeSanitized = sanitizeCode(codeRaw);
-
-                const nameRaw = String(item.name || "");
-                const nameNormalized = normalizePersianArabicNumbers(nameRaw).toLowerCase();
-
-                return codeNormalized.includes(queryNormalized) || 
-                       nameNormalized.includes(queryNormalized) || 
-                       (querySanitized && codeSanitized.includes(querySanitized));
-              }).slice(0, 20);
-
-              if (results.length === 0) {
-                ctx.reply(`❌ کالایی با مشخصات "${queryRaw}" برای حذف یافت نشد.`);
-              } else {
-                let replyText = `🗑️ نتایج یافت‌شده برای حذف کالا "${queryRaw}":\n\n`;
-                const buttons: any[][] = [];
-                results.forEach(item => {
-                   replyText += `🔹 *کد:* \`${item.code}\`\n📝 *نام:* ${item.name}\n📦 *موجودی:* ${item.stock}\n\n`;
-                   buttons.push([
-                     { text: `🗑️ حذف قطعی ${item.code}`, callback_data: `inv_del_${item.code}`, style: 'danger' }
-                   ]);
-                });
-                ctx.reply(replyText, {
-                  parse_mode: 'Markdown',
-                  reply_markup: { inline_keyboard: buttons }
-                });
-              }
+              await sendInventorySearchResults(ctx, text.trim(), "delete");
               delete adminSessions[ctx.from.id];
               return;
             }
@@ -3875,19 +4047,15 @@ async function startBot() {
             state.groups.push(groupInfo);
             saveState();
 
-            // Securing notice to admin on discovering a new group in background
-            if (state.config.adminId) {
-              try {
-                await bot.telegram.sendMessage(state.config.adminId, 
-                  `🔔 *ربات در گروه جدیدی فعالیت خود را آغاز کرد!*\n\n` +
-                  `👥 نام گروه: *${grpTitle}*\n` +
-                  `🆔 آیدی عددی گروه (Group ID): \`${grpId}\` ${grpUsername ? `\n🔗 یوزرنیم گروه: @${grpUsername}` : ""}\n\n` +
-                  `💡 برای محدود کردن اسکن کالاها به همین گروه، می‌توانید هم‌اکنون این آیدی را در تنظیمات پنل کپی و ذخیره کنید.`,
-                  { parse_mode: 'Markdown' }
-                );
-              } catch (err) {
-                console.error("Failed to notify admin on group text detection", err);
-              }
+            // Securing notice to ALL admins on discovering a new group in background
+            if (getAdminChatIds().length > 0) {
+              await notifyAdminsByBotSafe(
+                `🔔 <b>ربات در گروه جدیدی فعالیت خود را آغاز کرد!</b>\n\n` +
+                `👥 نام گروه: <b>${escapeHtml(grpTitle)}</b>\n` +
+                `🆔 آیدی عددی گروه (Group ID): <code>${escapeHtml(grpId)}</code>${grpUsername ? `\n🔗 یوزرنیم گروه: @${escapeHtml(grpUsername)}` : ""}\n\n` +
+                `💡 برای محدود کردن اسکن کالاها به همین گروه، می‌توانید هم‌اکنون این آیدی را در تنظیمات پنل کپی و ذخیره کنید.`,
+                { parse_mode: 'HTML' }
+              );
             }
           }
         }
@@ -3956,18 +4124,12 @@ async function startBot() {
             vipNotifyMsg += `\n📝 <b>متن کامل پیام فرستنده:</b>\n« ${escapeHtml(text)} »\n\n`;
             saveState();
 
-            try {
-              await bot?.telegram.sendMessage(state.config.adminId, vipNotifyMsg, { parse_mode: 'HTML' });
-              if (matchedUserRule.forwardMessage !== false && ctx.message && ctx.message.message_id) {
-                try {
-                  await bot?.telegram.forwardMessage(state.config.adminId, ctx.chat.id, ctx.message.message_id);
-                } catch (fe) {
-                  console.warn("Could not forward VIP message to admin", fe);
-                }
-              }
-            } catch (err) {
-              console.error("Failed to notify admin via bot on VIP rule", err);
-            }
+            await notifyAdminsByBotSafe(
+              vipNotifyMsg,
+              { parse_mode: 'HTML' },
+              matchedUserRule.forwardMessage !== false && ctx.message?.message_id ? ctx.chat.id : undefined,
+              matchedUserRule.forwardMessage !== false && ctx.message?.message_id ? ctx.message.message_id : undefined
+            );
             return;
           }
         }
@@ -4037,21 +4199,12 @@ async function startBot() {
 
             adminNotifyMsg += `📝 <b>متن پیام خریدار:</b>\n« ${escapeHtml(text)} »\n\n`;
 
-            try {
-              await bot?.telegram.sendMessage(state.config.adminId, adminNotifyMsg, { parse_mode: 'HTML' });
-              
-              // Forward the original triggering message from the group to the admin PV
-              if (ctx.message && ctx.message.message_id) {
-                 try {
-                    await bot?.telegram.forwardMessage(state.config.adminId, ctx.chat.id, ctx.message.message_id);
-                 } catch (fwdErr) {
-                    // Forwarding might fail if the user hid their account or the group restricts forwarding.
-                    console.warn("Could not forward original message", fwdErr);
-                 }
-              }
-            } catch (err) {
-              console.error("Failed to forward requesting message to admin", err);
-            }
+            await notifyAdminsByBotSafe(
+              adminNotifyMsg,
+              { parse_mode: 'HTML' },
+              ctx.message?.message_id ? ctx.chat.id : undefined,
+              ctx.message?.message_id ? ctx.message.message_id : undefined
+            );
           }
         }
       });
@@ -4140,7 +4293,7 @@ async function checkAndRecoverMainBot() {
   if (isReconnectingBot) return;
   isReconnectingBot = true;
   try {
-    if (state.isRunning && !bot && state.config.token && state.config.adminId) {
+    if (state.isRunning && !bot && state.config.token && getAdminChatIds().length > 0) {
       console.log("🔄 Background Supervisor: Bot was supposed to be running but is inactive. Recovering...");
       await startBot();
     }
@@ -4220,7 +4373,7 @@ setInterval(() => {
 }, 30000);
 
 // Auto-start on boot if configured and wasn't explicitly shut down by user
-if (state.isRunning !== false && state.config.token && state.config.adminId) {
+if (state.isRunning !== false && state.config.token && getAdminChatIds().length > 0) {
   console.log("🚀 Server boot: Auto-starting bot since it was previously active...");
   startBot().catch(console.error);
 } else {
@@ -4241,10 +4394,13 @@ app.get("/api/cron-keepalive", async (req, res) => {
     success: true,
     status: state.isRunning ? "running" : "stopped",
     botActive: !!bot,
+    adminCount: getAdminChatIds().length,
+    inventoryCount: (state.inventory || []).length,
     userbotActive: !!userbotClient?.connected,
     userbotTransportHealthy: isUserbotTransportHealthy(userbotClient),
     userbotWatchedGroups: userbotWatchedPollQueue.length,
     userbotLastHeartbeatAgoSec: userbotLastGetStateAt ? Math.round((now - userbotLastGetStateAt) / 1000) : null,
+    userbotLastMatchAgoSec: userbotLastMatchAt ? Math.round((now - userbotLastMatchAt) / 1000) : null,
     userbotPollFloodRemainingSec: userbotPollFloodUntil > now ? Math.round((userbotPollFloodUntil - now) / 1000) : 0,
     timestamp: new Date().toISOString()
   });
@@ -4290,6 +4446,7 @@ app.post("/api/config", async (req, res) => {
   const prevConfig = { ...state.config };
   const currentRules = state.config.userRules || [];
   const reqUserRules = req.body?.userRules;
+  const hasExplicitAdminId = Object.prototype.hasOwnProperty.call(req.body || {}, "adminId");
 
   state.config = { ...state.config, ...req.body };
 
@@ -4300,16 +4457,26 @@ app.post("/api/config", async (req, res) => {
     state.config.userRules = currentRules;
   }
 
-  if (state.config.adminId) state.config.adminId = String(state.config.adminId).trim();
-  if (state.config.groupId) state.config.groupId = String(state.config.groupId).trim();
-  if (state.config.proxyUrl !== undefined) state.config.proxyUrl = String(state.config.proxyUrl).trim();
+  if (hasExplicitAdminId) {
+    state.config.adminId = normalizeAdminIdsString(String(req.body.adminId ?? ""));
+  } else if (state.config.adminId) {
+    state.config.adminId = normalizeAdminIdsString(String(state.config.adminId));
+  }
+  if (state.config.groupId !== undefined) state.config.groupId = String(state.config.groupId ?? "").trim();
+  if (state.config.proxyUrl !== undefined) state.config.proxyUrl = String(state.config.proxyUrl ?? "").trim();
 
-  // If token and adminId are supplied and it wasn't explicitly disabled, let's target to run
-  if (state.isRunning !== false && state.config.token && state.config.adminId) {
+  // If token and at least one adminId are supplied and it wasn't explicitly disabled, let's target to run
+  if (state.isRunning !== false && state.config.token && getAdminChatIds().length > 0) {
     state.isRunning = true;
   }
 
-  saveState();
+  const savedOk = saveState({ allowAdminUpdate: hasExplicitAdminId });
+  if (!savedOk) {
+    return res.status(500).json({
+      success: false,
+      error: "خطا در ذخیره تنظیمات روی دیسک سرور (لطفاً دسترسی نوشتن فایل bot-data.json را بررسی کنید)."
+    });
+  }
 
   const botConfigChanged =
     prevConfig.token !== state.config.token ||
@@ -4317,7 +4484,7 @@ app.post("/api/config", async (req, res) => {
     prevConfig.botEnabled !== state.config.botEnabled;
 
   let started = !!bot;
-  if (state.isRunning && (!bot || botConfigChanged)) {
+  if (state.isRunning && getAdminChatIds().length > 0 && state.config.token && (!bot || botConfigChanged)) {
     started = await startBot();
   }
 
@@ -4340,7 +4507,14 @@ app.post("/api/config", async (req, res) => {
     await refreshWatchedGroupsFromConfig(userbotClient).catch(console.error);
   }
 
-  res.json({ success: true, isRunning: started });
+  res.json({
+    success: true,
+    isRunning: started,
+    config: state.config,
+    adminIds: getAdminChatIds(),
+    botActive: !!bot,
+    userbotActive: !!userbotClient?.connected
+  });
 });
 
 app.post("/api/proxy/test", async (req, res) => {
