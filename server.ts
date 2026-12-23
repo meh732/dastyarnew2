@@ -1326,8 +1326,7 @@ async function notifyAdminsSafe(htmlMsg: string): Promise<boolean> {
 
   // Fallback: Notify admins directly via Userbot PV if main bot failed or isn't running
   if (!deliveredAny && userbotClient?.connected) {
-    const targets = botMe?.username ? [botMe.username] : adminIds;
-    for (const target of targets) {
+    for (const target of adminIds) {
       try {
         for (const chunk of chunks) {
           await withTimeout(
